@@ -2984,8 +2984,14 @@ mod tests {
         (harness, client)
     }
 
+    #[rstest]
+    #[case::account_read(None)]
+    #[case::fill_after_update(Some(-1))]
+    #[case::fill_before_creation(Some(1))]
     #[tokio::test]
-    async fn unavailable_account_recovers_external_fills_on_the_same_worker() {
+    async fn unavailable_account_recovers_external_fills_on_the_same_worker(
+        #[case] order_offset_ms: Option<i64>,
+    ) {
         let (url, updates, websocket) = account_update_websocket().await;
         let now_ms = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000;
         let mut fill: serde_json::Value = serde_json::from_str(&external_fill_event()).unwrap();
@@ -3000,12 +3006,15 @@ mod tests {
         let stream = updates.clone();
         let server = MockServer::new(move |request| {
             let phase = venue.load(Ordering::Acquire);
-            if phase == 1 && request.path == "/papi/v1/um/positionSide/dual" {
+            if phase == 1
+                && order_offset_ms.is_none()
+                && request.path == "/papi/v1/um/positionSide/dual"
+            {
                 return Reply::raw(400, r#"{"code":-2013,"msg":"Order does not exist"}"#);
             }
 
-            if phase >= 2 {
-                let qty = if phase == 2 { "0.001" } else { "0.002" };
+            if phase >= 2 || (phase == 1 && order_offset_ms.is_some()) {
+                let qty = if phase <= 2 { "0.001" } else { "0.002" };
                 let mut order = testing::order();
                 order["orderId"] = json!(42);
                 order["clientOrderId"] = json!("client-1");
@@ -3014,8 +3023,13 @@ mod tests {
                 order["executedQty"] = json!(qty);
                 order["price"] = json!("42000.10");
                 order["avgPrice"] = json!("42000.10");
-                order["time"] = json!(now_ms);
-                order["updateTime"] = json!(now_ms);
+                let order_ms = if phase == 1 {
+                    now_ms.checked_add_signed(order_offset_ms.unwrap()).unwrap()
+                } else {
+                    now_ms
+                };
+                order["time"] = json!(order_ms);
+                order["updateTime"] = json!(order_ms);
 
                 match request.path.as_str() {
                     "/papi/v1/um/positionRisk" => {
@@ -3027,6 +3041,7 @@ mod tests {
                     "/papi/v1/um/openOrders" | "/papi/v1/um/allOrders" => {
                         return Reply::json(&json!([order]));
                     }
+                    "/papi/v1/um/order" => return Reply::json(&order),
                     "/papi/v1/um/userTrades" => {
                         let mut trade = testing::trade();
                         trade["time"] = json!(now_ms);
@@ -3038,6 +3053,10 @@ mod tests {
                         trade["qty"] = json!("0.001");
                         trade["commissionAsset"] = json!("BNB");
                         trade["commission"] = json!("-0.00000123");
+
+                        if phase == 1 {
+                            return Reply::json(&json!([trade]));
+                        }
 
                         if phase == 2 {
                             venue.store(3, Ordering::Release);
@@ -3088,11 +3107,25 @@ mod tests {
         );
         let failed = reader.snapshot();
         assert_eq!(failed["account_state_current"], false);
-        assert!(
-            failed["restriction_cause"]
-                .as_str()
-                .unwrap()
-                .contains("/papi/v1/um/positionSide/dual")
+        let cause = failed["restriction_cause"].as_str().unwrap();
+        if let Some(offset) = order_offset_ms {
+            let order_ms = now_ms.checked_add_signed(offset).unwrap();
+            let boundary = if offset < 0 {
+                "after order update"
+            } else {
+                "before order creation"
+            };
+            assert!(cause.contains(&format!("1 ms {boundary}")), "{cause}");
+            assert!(cause.contains("symbol=BTCUSDT orderId=42 tradeId=7"));
+            assert!(cause.contains(&format!(
+                "order.time={order_ms} order.updateTime={order_ms} trade.time={now_ms}"
+            )));
+        } else {
+            assert!(cause.contains("/papi/v1/um/positionSide/dual"));
+        }
+        assert_eq!(
+            failed["fallback_recovery"]["manual_intervention_required"],
+            false
         );
         updates.send(fill.to_string()).unwrap();
         assert!(

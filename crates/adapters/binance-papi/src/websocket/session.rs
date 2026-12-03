@@ -54,7 +54,7 @@ use crate::{
         BinancePapiAccountProjection, BinancePapiProjectionStatus, BinancePapiReadOnlyClient,
         BinancePapiReadOnlyConfig, BinancePapiReadOnlySnapshot,
     },
-    reports::KNOWN_HISTORY_LIMITATION,
+    reports::{FillIntervalError, KNOWN_HISTORY_LIMITATION},
 };
 
 const MAX_RECOVERY_ROUNDS: u32 = 3;
@@ -911,6 +911,7 @@ impl SessionShared {
 
     fn recovery_failed(&self, stage: &str, e: &anyhow::Error, replace_transport: bool) {
         let retryable = e.is::<TransientRecoveryFailure>()
+            || e.is::<FillIntervalError>()
             || e.downcast_ref::<PapiHttpError>()
                 .is_some_and(PapiHttpError::recoverable_account_read);
         self.record_restriction(format!("{stage}: {e}"), retryable, replace_transport);

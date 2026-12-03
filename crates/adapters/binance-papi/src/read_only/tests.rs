@@ -1256,6 +1256,43 @@ async fn test_fills_backfill_orders_older_than_the_window() {
 }
 
 #[tokio::test]
+async fn stale_order_history_is_refreshed_once_for_all_its_fills() {
+    let server = MockServer::new(|request| match request.path.as_str() {
+        "/papi/v1/um/allOrders" => Reply::json(&json!([testing::order()])),
+        "/papi/v1/um/userTrades" => {
+            let mut first = testing::trade();
+            first["qty"] = json!("0.005");
+            let mut second = first.clone();
+            second["id"] = json!(67880590);
+            Reply::json(&json!([first, second]))
+        }
+        "/papi/v1/um/order" => Reply::json(&testing::filled_order()),
+        _ => testing::quiet(request),
+    })
+    .await;
+    let snapshot = testing::client(&server, &["BTCUSDT"])
+        .generate_mass_status(ms(TRADE_TIME - 2_000), ms(TRADE_TIME))
+        .await
+        .unwrap();
+    let orders = snapshot.mass_status.order_reports();
+    let order = orders.values().next().unwrap();
+    assert_eq!(order.order_status, OrderStatus::Filled);
+    assert_eq!(order.ts_last, ms(TRADE_TIME));
+    assert_eq!(
+        snapshot.mass_status.fill_reports()[&order.venue_order_id].len(),
+        2
+    );
+    let lookups: Vec<_> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/papi/v1/um/order")
+        .collect();
+    assert_eq!(lookups.len(), 1);
+    assert_eq!(lookups[0].params["symbol"], "BTCUSDT");
+    assert_eq!(lookups[0].params["orderId"], "270093109");
+}
+
+#[tokio::test]
 async fn test_missing_linked_order_fails_instead_of_inventing_a_lifecycle() {
     let server = MockServer::new(|request| {
         if request.path == "/papi/v1/um/userTrades" {

@@ -210,15 +210,23 @@ impl ReportCollector<'_> {
         for (symbol, mut book) in books {
             self.resolve_children(&symbol, &mut book).await?;
 
+            let mut lookup_ids = BTreeSet::new();
+
             for trade in book.trades.values() {
                 commission(trade)?;
 
-                if !book.orders.contains_key(&trade.order_id) {
-                    let row = self
-                        .lookup_ordinary(&symbol, Some(trade.order_id), None)
-                        .await?;
-                    book.orders.insert(row.order_id, row);
+                // A fill can arrive between the order and trade history reads
+                if book.orders.get(&trade.order_id).is_none_or(|order| {
+                    !book.children.contains_key(&trade.order_id)
+                        && validate_fill_interval(order, trade).is_err()
+                }) {
+                    lookup_ids.insert(trade.order_id);
                 }
+            }
+
+            for id in lookup_ids {
+                let order = self.lookup_ordinary(&symbol, Some(id), None).await?;
+                book.orders.insert(id, order);
             }
 
             let (symbol_orders, symbol_fills) = self.build_reports(&symbol, &book, Some(window))?;
@@ -565,11 +573,7 @@ impl ReportCollector<'_> {
                 .orders
                 .get(&row.order_id)
                 .ok_or_else(|| anyhow::anyhow!("PAPI fill has no source order"))?;
-            anyhow::ensure!(
-                row.time.nanoseconds >= source_order.time.nanoseconds
-                    && row.time.nanoseconds <= source_order.update_time.nanoseconds,
-                "PAPI fill is outside its source order's execution interval"
-            );
+            validate_fill_interval(source_order, row)?;
             let fill = fill_report(row, ctx, order)?;
             let total = quantities.entry(venue_id).or_insert(Decimal::ZERO);
             *total = total
@@ -634,6 +638,45 @@ struct SymbolReports {
     open_orders: BTreeSet<i64>,
     open_algos: BTreeSet<i64>,
     children: BTreeMap<i64, i64>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "PAPI fill is {delta_ms} ms {boundary}: symbol={symbol} orderId={order_id} tradeId={trade_id} \
+     order.time={created_ms} order.updateTime={updated_ms} trade.time={trade_ms} (Unix ms)"
+)]
+pub(crate) struct FillIntervalError {
+    symbol: String,
+    order_id: i64,
+    trade_id: i64,
+    created_ms: i64,
+    updated_ms: i64,
+    trade_ms: i64,
+    boundary: &'static str,
+    delta_ms: u64,
+}
+
+fn validate_fill_interval(order: &OrderRow, trade: &TradeRow) -> Result<(), FillIntervalError> {
+    let created_ms = order.time.milliseconds;
+    let updated_ms = order.update_time.milliseconds;
+    let trade_ms = trade.time.milliseconds;
+    let (boundary, limit) = if trade_ms < created_ms {
+        ("before order creation", created_ms)
+    } else if trade_ms > updated_ms {
+        ("after order update", updated_ms)
+    } else {
+        return Ok(());
+    };
+    Err(FillIntervalError {
+        symbol: trade.symbol.clone(),
+        order_id: trade.order_id,
+        trade_id: trade.id,
+        created_ms,
+        updated_ms,
+        trade_ms,
+        boundary,
+        delta_ms: trade_ms.abs_diff(limit),
+    })
 }
 
 fn validate_client_identities(reports: &[OrderStatusReport]) -> anyhow::Result<()> {

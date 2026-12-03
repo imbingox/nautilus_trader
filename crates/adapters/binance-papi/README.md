@@ -61,6 +61,11 @@ can recover through REST alone. A disconnected stream or failed listen-key renew
 transport replacement. Each failed fallback retries after 1, 2, 4 and then progressively longer
 delays up to 60 seconds. The serial session driver owns all reconciliation attempts.
 
+If a fill falls outside its source order's execution interval, reconciliation checks the order
+by symbol and order ID. If the timestamps still disagree, the account stays restricted and the
+worker retries on the fallback schedule. The failure identifies the order, trade, three venue
+timestamps in milliseconds, and how far the fill fell before creation or after the last update.
+
 The `fallback_recovery` object includes the last failure, last attempt time, next attempt time,
 and whether manual intervention is required. Authentication failures, closed rate-limit gates,
 and conflicting facts require intervention. Strategies can resume position-dependent work once
