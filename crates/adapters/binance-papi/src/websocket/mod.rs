@@ -16,6 +16,7 @@
 //! Portfolio Margin private account-stream transport and recovery ownership.
 
 mod messages;
+mod recovery;
 mod reports;
 mod state;
 

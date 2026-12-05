@@ -61,6 +61,19 @@ can recover through REST alone. A disconnected stream or failed listen-key renew
 transport replacement. Each failed fallback retries after 1, 2, 4 and then progressively longer
 delays up to 60 seconds. The serial session driver owns all reconciliation attempts.
 
+Position backfills use the source order and individual trades from the same REST collection.
+A fallback can repair an external order previously sized from its first trade when the venue
+bundle confirms the retained execution and accounts for the cumulative filled quantity.
+The engine preserves the original trade and its fees. Account queries resume after application
+is confirmed. During fallback, the worker fixes a history cutoff and joins a bounded batch of
+private order and account updates to that collection. A later trade must explain the change
+in cumulative executed quantity. Each trade advances the position once, and reported account
+position changes must agree. The worker reads wallet and margin risk after the captured batch.
+Subsequent updates stay queued until the engine acknowledges the checkpoint. Continuous
+ordinary fills can therefore be applied without waiting for a quiet history scan. A temporary
+stream queue overflow triggers transport replacement and a new REST baseline. An exhausted
+request budget retries on the fallback schedule.
+
 If a fill falls outside its source order's execution interval, reconciliation checks the order
 by symbol and order ID. If the timestamps still disagree, the account stays restricted and the
 worker retries on the fallback schedule. The failure identifies the order, trade, three venue
@@ -204,14 +217,14 @@ increase-risk admission closed.
 
 ## Private-stream capability matrix
 
-| Source or event                                                         | Observation behavior                                                                                                                                                |
-| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| listen key POST/PUT/DELETE                                              | API-key authenticated lifecycle with empty-response support; no signed query or arbitrary write surface.                                                            |
-| `ORDER_TRADE_UPDATE`                                                    | Validates ordinary type, side, TIF, quantity, price, reduce-only and one-way terms; emits one deduplicated typed order/fill delivery with signed native commission. |
-| `ALGO_UPDATE`                                                           | Accepts the current `ao` UM one-way schema and retains parent/child identity; legacy conditional events are restricted.                                             |
-| `ACCOUNT_UPDATE`                                                        | Treats positions as partial rows, never clears an omitted position, and schedules one 3-5 second current-state risk refresh without historical scans.               |
-| Balance, liability, risk, and config notices                            | Invalidates the affected source and coalesces a bounded REST refresh; it does not synthesize PM wallet totals from UM deltas.                                       |
-| Unknown critical event, unsupported product/mode, conflict, or overflow | Revokes synchronization and latches the session in `restricted` until an explicit new session generation.                                                           |
+| Source or event                                                        | Observation behavior                                                                                                                                                |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| listen key POST/PUT/DELETE                                             | API-key authenticated lifecycle with empty-response support; no signed query or arbitrary write surface.                                                            |
+| `ORDER_TRADE_UPDATE`                                                   | Validates ordinary type, side, TIF, quantity, price, reduce-only and one-way terms; emits one deduplicated typed order/fill delivery with signed native commission. |
+| `ALGO_UPDATE`                                                          | Accepts the current `ao` UM one-way schema and retains parent/child identity; legacy conditional events are restricted.                                             |
+| `ACCOUNT_UPDATE`                                                       | Treats positions as partial rows, never clears an omitted position, and schedules one 3-5 second current-state risk refresh without historical scans.               |
+| Balance, liability, risk, and config notices                           | Invalidates the affected source and coalesces a bounded REST refresh; it does not synthesize PM wallet totals from UM deltas.                                       |
+| Unknown critical event, unsupported product/mode, or conflicting facts | Revokes synchronization and latches the session in `restricted` until an explicit new session generation.                                                           |
 
 The first supported private scope is declared linear UM instruments in one-way mode. WebSocket
 facts and REST history share bounded identity retention. REST remains authoritative for the PM

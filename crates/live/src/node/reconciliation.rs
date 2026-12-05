@@ -22,7 +22,7 @@
 //! validation and individual reconciliation operations. This module owns recurring task lifecycles
 //! and leaves activity and retry state with the manager.
 
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{collections::BTreeMap, future::Future, pin::Pin, time::Duration};
 
 use indexmap::{IndexMap, IndexSet};
 use nautilus_common::{
@@ -37,8 +37,10 @@ use nautilus_common::{
 };
 use nautilus_core::UUID4;
 use nautilus_model::{
-    identifiers::{ClientId, ClientOrderId},
-    reports::{FillReport, PositionStatusReport},
+    enums::OrderStatus,
+    identifiers::{ClientId, ClientOrderId, VenueOrderId},
+    orders::Order,
+    reports::{FillReport, OrderStatusReport, PositionStatusReport},
 };
 
 use super::{LiveNode, NodeState};
@@ -253,6 +255,7 @@ impl LiveNode {
                         PositionFillReportResult {
                             position_result,
                             reports: result.reports,
+                            orders: result.orders,
                             successful_keys: result.successful_keys,
                         },
                     )),
@@ -298,6 +301,7 @@ impl LiveNode {
         let PositionFillReportResult {
             mut position_result,
             mut reports,
+            orders,
             successful_keys,
         } = result;
         let mut venue_reports = IndexMap::new();
@@ -332,7 +336,10 @@ impl LiveNode {
             let mut applied_fill = false;
             let mut blocked = false;
 
-            for mut report in reports.shift_remove(&key).unwrap_or_default() {
+            let key_fills = reports.shift_remove(&key).unwrap_or_default();
+            for original in &key_fills {
+                let mut report = original.clone();
+
                 if self.exec_manager.position_activity_revision(&key) != expected_revision {
                     blocked = true;
                     break;
@@ -390,6 +397,22 @@ impl LiveNode {
                     break;
                 }
 
+                if let Some(order) = orders.get(&(key, report.venue_order_id))
+                    && !self
+                        .kernel
+                        .exec_engine()
+                        .borrow_mut()
+                        .prepare_order_for_position_fill(
+                            order,
+                            &report,
+                            &key_fills,
+                            key_venue_reports,
+                        )
+                {
+                    blocked = true;
+                    break;
+                }
+
                 self.process_exec_event(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(
                     report.clone(),
                 ))));
@@ -406,6 +429,32 @@ impl LiveNode {
                     );
                     blocked = true;
                     break;
+                }
+
+                if let Some(source) = orders.get(&(key, report.venue_order_id))
+                    && matches!(
+                        source.order_status,
+                        OrderStatus::Canceled | OrderStatus::Expired
+                    )
+                {
+                    let cache = self.kernel.cache();
+                    let ready = {
+                        let cache = cache.borrow();
+                        cache
+                            .client_order_id(&source.venue_order_id)
+                            .and_then(|id| cache.order(id))
+                            .is_some_and(|order| {
+                                order.status() == OrderStatus::PartiallyFilled
+                                    && order.filled_qty() == source.filled_qty
+                            })
+                    };
+
+                    if ready {
+                        self.kernel
+                            .exec_engine()
+                            .borrow_mut()
+                            .reconcile_order_status_report(source);
+                    }
                 }
 
                 expected_revision = next_revision;
@@ -551,6 +600,7 @@ pub(super) async fn request_position_fill_reports(
     clients: Vec<LiveExecutionClient>,
     queries: Vec<PositionFillReportQuery>,
 ) -> PositionFillReportQueryResult {
+    let mut source_orders = BTreeMap::new();
     let mut reports_by_key: IndexMap<InstrumentAccountKey, Vec<FillReport>> = IndexMap::new();
     let mut queried_keys = IndexSet::new();
     let mut failed_keys = IndexSet::new();
@@ -573,12 +623,21 @@ pub(super) async fn request_position_fill_reports(
         };
 
         let command = query.command;
-        match client.generate_fill_reports(command.clone()).await {
-            Ok(reports)
-                if reports
+        match client.generate_position_fill_reports(command.clone()).await {
+            Ok((orders, reports))
+                if orders
                     .iter()
-                    .all(|report| fill_report_matches_query_scope(report, query.key, &command)) =>
+                    .all(|order| (order.instrument_id, order.account_id) == query.key)
+                    && reports.iter().all(|report| {
+                        fill_report_matches_query_scope(report, query.key, &command)
+                    }) =>
             {
+                for order in orders {
+                    let entry = (query.key, order.venue_order_id);
+                    if source_orders.insert(entry, order).is_some() {
+                        failed_keys.insert(query.key);
+                    }
+                }
                 reports_by_key.entry(query.key).or_default().extend(
                     reports
                         .into_iter()
@@ -646,6 +705,7 @@ pub(super) async fn request_position_fill_reports(
 
     PositionFillReportQueryResult {
         reports: reports_by_key,
+        orders: source_orders,
         successful_keys,
     }
 }
@@ -791,6 +851,7 @@ pub(super) enum PositionReportTaskResult {
 pub(super) struct PositionFillReportResult {
     pub(super) position_result: PositionReportResult,
     pub(super) reports: IndexMap<InstrumentAccountKey, Vec<FillReport>>,
+    pub(super) orders: BTreeMap<(InstrumentAccountKey, VenueOrderId), OrderStatusReport>,
     pub(super) successful_keys: IndexSet<InstrumentAccountKey>,
 }
 
@@ -803,5 +864,6 @@ struct PositionReportQueryResult {
 /// Fill reports grouped by keys with complete, consistent query results.
 pub(super) struct PositionFillReportQueryResult {
     pub(super) reports: IndexMap<InstrumentAccountKey, Vec<FillReport>>,
+    pub(super) orders: BTreeMap<(InstrumentAccountKey, VenueOrderId), OrderStatusReport>,
     pub(super) successful_keys: IndexSet<InstrumentAccountKey>,
 }

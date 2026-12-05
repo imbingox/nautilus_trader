@@ -3282,7 +3282,7 @@ impl Cache {
         // transition) leaves the canonical cell untouched. On success we swap the
         // post-event value back into the cell so subsequent reads see the new state.
         let mut snapshot = order_cell.borrow().clone();
-        snapshot.apply(event.clone())?;
+        snapshot.apply_event(event.clone())?;
 
         // Preflight only reverse ownership. A same-client forward mismatch remains a logged
         // refresh inconsistency, while other refresh failures, such as a backing database error,

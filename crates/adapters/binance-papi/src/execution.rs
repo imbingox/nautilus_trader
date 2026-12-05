@@ -550,6 +550,7 @@ impl BinancePapiExecutionClient {
                 && handoff_failure.is_none()
                 && evidence.as_ref().is_some_and(|value| {
                     value.transport_connected
+                        && value.buffered_bytes == 0
                         && value.received_fact_version == value.applied_fact_version
                 });
             let session_authorized = evidence.as_ref().is_some_and(|value| {
@@ -1081,7 +1082,7 @@ impl BinancePapiExecutionClient {
                 None,
             )
             .iter()
-            .map(|position| position.signed_decimal_qty())
+            .map(|position| position.signed_quantity_at_size_precision())
             .sum();
         signed_quantity == report.signed_decimal_qty
     }
@@ -2180,6 +2181,13 @@ impl ExecutionClient for BinancePapiExecutionClient {
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
+        Ok(self.generate_position_fill_reports(cmd).await?.1)
+    }
+
+    async fn generate_position_fill_reports(
+        &self,
+        cmd: GenerateFillReports,
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<FillReport>)> {
         let instrument_id = cmd
             .instrument_id
             .ok_or_else(|| anyhow::anyhow!("PAPI fill queries require an instrument ID"))?;
@@ -2187,7 +2195,7 @@ impl ExecutionClient for BinancePapiExecutionClient {
             .start
             .ok_or_else(|| anyhow::anyhow!("PAPI fill queries require a lower time bound"))?;
         let reader = self.reader()?;
-        let fills = reader
+        let (orders, fills) = reader
             .scoped_fill_reports(
                 instrument_id,
                 cmd.venue_order_id,
@@ -2196,7 +2204,7 @@ impl ExecutionClient for BinancePapiExecutionClient {
             )
             .await?;
         Self::log_report_receipt(fills.len(), "fill", cmd.log_receipt_level);
-        Ok(fills)
+        Ok((orders, fills))
     }
 
     async fn generate_position_status_reports(
@@ -2985,12 +2993,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case::account_read(None)]
-    #[case::fill_after_update(Some(-1))]
-    #[case::fill_before_creation(Some(1))]
+    #[case::account_read(None, false, false)]
+    #[case::fill_after_update(Some(-1), false, false)]
+    #[case::fill_before_creation(Some(1), false, false)]
+    #[case::retained_first_fill(None, true, false)]
+    #[case::live_trades_on_every_history_read(None, true, true)]
     #[tokio::test]
     async fn unavailable_account_recovers_external_fills_on_the_same_worker(
         #[case] order_offset_ms: Option<i64>,
+        #[case] retained_first_fill: bool,
+        #[case] busy: bool,
     ) {
         let (url, updates, websocket) = account_update_websocket().await;
         let now_ms = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000;
@@ -3004,6 +3016,9 @@ mod tests {
         let phase = Arc::new(AtomicUsize::new(0));
         let venue = Arc::clone(&phase);
         let stream = updates.clone();
+        let overlapping_reads = Arc::new(AtomicUsize::new(0));
+        let overlaps = Arc::clone(&overlapping_reads);
+        let first_live_time = AtomicU64::new(0);
         let server = MockServer::new(move |request| {
             let phase = venue.load(Ordering::Acquire);
             if phase == 1
@@ -3039,6 +3054,14 @@ mod tests {
                         return Reply::json(&json!([position]));
                     }
                     "/papi/v1/um/openOrders" | "/papi/v1/um/allOrders" => {
+                        if busy && phase >= 3 && request.path == "/papi/v1/um/allOrders" {
+                            // The first new trade is already visible to allOrders after openOrders.
+                            let time =
+                                get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000;
+                            first_live_time.store(time, Ordering::Release);
+                            order["executedQty"] = json!("0.003");
+                            order["updateTime"] = json!(time);
+                        }
                         return Reply::json(&json!([order]));
                     }
                     "/papi/v1/um/order" => return Reply::json(&order),
@@ -3067,7 +3090,46 @@ mod tests {
                         }
                         let mut next_trade = trade.clone();
                         next_trade["id"] = json!(8);
-                        return Reply::json(&json!([trade, next_trade]));
+                        let mut reply = Reply::json(&json!([trade, next_trade]));
+
+                        if retained_first_fill {
+                            let read = overlaps.fetch_add(1, Ordering::Relaxed);
+                            if busy {
+                                // Every history read produces more actual executions after its upper bound.
+                                let start =
+                                    get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000;
+
+                                for offset in 0..3 {
+                                    let number = 3 + 3 * read + offset;
+                                    let mut live = second.clone();
+                                    let time = if offset == 0 {
+                                        first_live_time.load(Ordering::Acquire)
+                                    } else {
+                                        start
+                                    };
+                                    live["E"] = json!(time);
+                                    live["T"] = json!(time);
+                                    live["o"]["T"] = json!(time);
+                                    live["o"]["t"] = json!(6 + number);
+                                    live["o"]["z"] = json!(format!("0.{number:03}"));
+                                    stream.send(live.to_string()).unwrap();
+                                    stream.send(live.to_string()).unwrap();
+                                }
+                                let mut account: serde_json::Value =
+                                    serde_json::from_str(&funding_event()).unwrap();
+                                account["E"] = json!(start);
+                                account["T"] = json!(start);
+                                account["a"]["P"] =
+                                    json!([{"s":"BTCUSDT","pa":"0.005","ps":"BOTH"}]);
+                                stream.send(account.to_string()).unwrap();
+                            } else {
+                                let mut delayed = second.clone();
+                                delayed["E"] = json!(now_ms + 1 + read as u64);
+                                stream.send(delayed.to_string()).unwrap();
+                            }
+                            reply.delay = Duration::from_millis(50);
+                        }
+                        return reply;
                     }
                     _ => {}
                 }
@@ -3080,6 +3142,7 @@ mod tests {
         config.account_recovery_timeout = Duration::from_millis(350);
         config.refresh_debounce = Duration::from_millis(10);
         let (mut harness, client) = connected_account_client(config, None).await;
+        let query = account_query(&client);
         let reader = client.recovery_reader();
         harness.register_client(Box::new(client)).unwrap();
         assert!(
@@ -3092,6 +3155,38 @@ mod tests {
             reader.snapshot()
         );
 
+        // Reproduce the old position backfill: the first trade consumed its provisional order
+        if retained_first_fill {
+            let retained = FillReport::new(
+                harness.account_id(),
+                harness.instrument_id(),
+                VenueOrderId::from("PAPI:O:BTCUSDT:42"),
+                "7".into(),
+                OrderSide::Buy,
+                Quantity::from("0.001"),
+                Price::from("42000.10"),
+                Money::from("-0.00000123 BNB"),
+                LiquiditySide::Taker,
+                Some(ClientOrderId::from("client-1")),
+                None,
+                ms(now_ms),
+                ms(now_ms),
+                None,
+            );
+            harness
+                .exec_engine()
+                .borrow_mut()
+                .reconcile_fill_report(&retained);
+            assert_eq!(
+                harness
+                    .cache()
+                    .borrow()
+                    .order(&ClientOrderId::from("client-1"))
+                    .unwrap()
+                    .status(),
+                OrderStatus::Filled
+            );
+        }
         phase.store(1, Ordering::Release);
         updates.send(funding_event()).unwrap();
         assert!(
@@ -3174,19 +3269,30 @@ mod tests {
                     None,
                 )
                 .iter()
-                .map(|position| position.signed_decimal_qty())
+                .map(|position| position.signed_quantity_at_size_precision())
                 .sum()
         };
+        let caught_up = if busy { dec!(0.005) } else { dec!(0.002) };
         assert!(
             harness
                 .pump_until(Duration::from_secs(30), |cache| {
                     reader.snapshot()["account_state_current"] == true
-                        && position(cache) == dec!(0.002)
+                        && position(cache) == caught_up
                 })
                 .await,
-            "{}",
-            reader.snapshot()
+            "{}; position={}; order={:?}",
+            reader.snapshot(),
+            position(&harness.cache().borrow()),
+            harness
+                .cache()
+                .borrow()
+                .order(&ClientOrderId::from("client-1"))
+                .map(|o| o.events().into_iter().cloned().collect::<Vec<_>>())
         );
+
+        if retained_first_fill {
+            assert_eq!(overlapping_reads.load(Ordering::Relaxed), 1);
+        }
         let recovered = reader.snapshot();
         assert_eq!(
             recovered["session_generation"],
@@ -3198,24 +3304,62 @@ mod tests {
             let cache = harness.cache().borrow();
             let order = cache.order(&id).unwrap();
             assert_eq!(order.status(), OrderStatus::PartiallyFilled);
-            assert_eq!(order.trade_ids().len(), 2);
+            assert_eq!(order.trade_ids().len(), if busy { 5 } else { 2 });
+            assert_eq!(order.filled_qty().as_decimal(), caught_up);
         }
 
         updates.send(fill.to_string()).unwrap();
-        fill["o"]["t"] = json!(9);
-        fill["o"]["z"] = json!("0.003");
+        let latest = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000;
+        fill["E"] = json!(latest);
+        fill["T"] = json!(latest);
+        fill["o"]["T"] = json!(latest);
+        fill["o"]["t"] = json!(if busy { 12 } else { 9 });
+        fill["o"]["z"] = json!(if busy { "0.006" } else { "0.003" });
         updates.send(fill.to_string()).unwrap();
         assert!(
             harness
                 .pump_until(Duration::from_secs(30), |cache| {
                     reader.snapshot()["account_state_current"] == true
-                        && position(cache) == dec!(0.003)
-                        && cache.order(&id).unwrap().trade_ids().len() == 3
+                        && position(cache) == caught_up + dec!(0.001)
+                        && cache.order(&id).unwrap().trade_ids().len() == if busy { 6 } else { 3 }
                 })
                 .await,
             "{}",
             reader.snapshot()
         );
+
+        if retained_first_fill {
+            let account_id = harness.account_id();
+            let previous = harness
+                .cache()
+                .borrow()
+                .account(&account_id)
+                .unwrap()
+                .last_event()
+                .unwrap()
+                .event_id;
+            harness
+                .exec_engine()
+                .borrow_mut()
+                .execute(TradingCommand::QueryAccount(query));
+            assert!(
+                harness
+                    .pump_until(Duration::from_secs(15), |cache| {
+                        cache.account(&account_id).is_some_and(|account| {
+                            account.last_event().is_some_and(|event| {
+                                event.event_id != previous
+                                    && event.info.as_ref().is_some_and(|info| {
+                                        info["papi"]["portfolio_margin"]["actual_equity"]
+                                            .is_string()
+                                            && info["papi"]["portfolio_margin"]["uni_mmr"]
+                                                .is_string()
+                                    })
+                            })
+                        })
+                    })
+                    .await
+            );
+        }
         harness.exec_engine().borrow_mut().stop_clients();
         websocket.abort();
     }
@@ -3565,7 +3709,7 @@ mod tests {
                     None,
                 )
                 .iter()
-                .map(|position| position.signed_decimal_qty())
+                .map(|position| position.signed_quantity_at_size_precision())
                 .sum()
         };
         assert!(
@@ -4662,7 +4806,13 @@ mod tests {
             .end(Some(ms(TRADE_TIME)))
             .build()
             .unwrap();
-        let fills = client.generate_fill_reports(query.clone()).await.unwrap();
+        let (orders, fills) = client
+            .generate_position_fill_reports(query.clone())
+            .await
+            .unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].venue_order_id, fills[0].venue_order_id);
+        assert_eq!(orders[0].quantity, Quantity::from("0.010"));
         assert_eq!(fills.len(), 1);
         assert_eq!(fills[0].instrument_id, instrument);
         assert_eq!(fills[0].ts_event, ms(TRADE_TIME));

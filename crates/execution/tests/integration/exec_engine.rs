@@ -80,7 +80,7 @@ use nautilus_model::{
     },
     instruments::{
         CurrencyPair, FuturesContract, Instrument, InstrumentAny,
-        stubs::{audusd_sim, gbpusd_sim},
+        stubs::{audusd_sim, crypto_perpetual_ethusdt, gbpusd_sim},
     },
     orders::{
         Order, OrderAny, OrderList,
@@ -19375,6 +19375,153 @@ fn test_reconcile_order_with_fills_creates_external_with_real_fill(
     // Real fill metadata is preserved instead of an inferred trade ID.
     assert_eq!(order.trade_ids().len(), 1);
     assert_eq!(*order.trade_ids()[0], trade_id);
+}
+
+#[rstest]
+#[case::btc_filled("0.010", &[("trade-2", "0.003")], "0.013", OrderStatus::Filled, "-0.287 USDT")]
+#[case::sol_partial("9.21", &[("trade-2", "28.41")], "48.77", OrderStatus::PartiallyFilled, "-0.20 USDT")]
+#[case::sol_three_trades("9.21", &[("trade-2", "28.41"), ("trade-3", "11.15")], "50.00", OrderStatus::PartiallyFilled, "-0.30 USDT")]
+#[case::late_fill_after_cancel("41.90", &[("trade-2", "32.63")], "80.00", OrderStatus::Canceled, "-0.20 USDT")]
+fn test_rebuild_fill_only_order_preserves_each_trade(
+    mut execution_engine: ExecutionEngine,
+    #[case] first: &str,
+    #[case] remaining: &[(&str, &str)],
+    #[case] total: &str,
+    #[case] status: OrderStatus,
+    #[case] realized_pnl: &str,
+) {
+    let instrument = crypto_perpetual_ethusdt();
+    execution_engine
+        .cache()
+        .borrow_mut()
+        .add_instrument(instrument.clone().into())
+        .unwrap();
+    execution_engine
+        .cache()
+        .borrow_mut()
+        .add_account(cash_account_for(AccountId::test_default()).into())
+        .unwrap();
+    let client_id = ClientOrderId::from("external-order");
+    let venue_id = VenueOrderId::from("venue-order");
+    let make_fill = |id, quantity| {
+        let mut fill = create_fill_report(
+            instrument.id(),
+            Some(client_id),
+            venue_id,
+            TradeId::from(id),
+            Quantity::from(quantity),
+            Price::from("1.00000"),
+        );
+        fill.commission = Money::from("0.10 USDT");
+        fill
+    };
+    let first = make_fill("trade-1", first);
+    let mut fills = vec![first.clone()];
+    fills.extend(remaining.iter().map(|&(id, qty)| make_fill(id, qty)));
+    let filled = fills
+        .iter()
+        .fold(Quantity::zero(3), |qty, fill| qty + fill.last_qty);
+    let expected_fees = fills
+        .iter()
+        .fold(Money::from("0 USDT"), |fees, fill| fees + fill.commission);
+    let report = create_order_status_report(
+        Some(client_id),
+        venue_id,
+        instrument.id(),
+        status,
+        Quantity::from(total),
+        filled,
+    );
+
+    let prior = if status == OrderStatus::Filled {
+        let mut open = make_fill("open-short", "0.695");
+        open.order_side = OrderSide::Sell;
+        open.last_px = Price::from("2.00000");
+        open.client_order_id = Some(ClientOrderId::from("prior-short"));
+        open.venue_order_id = VenueOrderId::from("prior-short");
+        let mut source = create_order_status_report(
+            open.client_order_id,
+            open.venue_order_id,
+            instrument.id(),
+            OrderStatus::Filled,
+            open.last_qty,
+            open.last_qty,
+        );
+        source.order_side = Some(OrderSide::Sell);
+        source.price = Some(open.last_px);
+        execution_engine.reconcile_order_with_fills(&source, &[open]);
+        dec!(-0.695)
+    } else {
+        Decimal::ZERO
+    };
+    let expected = prior + filled.as_decimal();
+    execution_engine.reconcile_fill_report(&first);
+    let mut conflicting = fills.clone();
+    conflicting[0].commission = Money::from("0.11 USDT");
+    execution_engine.reconcile_order_with_fills(&report, &conflicting);
+    assert_eq!(
+        execution_engine
+            .cache()
+            .borrow()
+            .order(&client_id)
+            .unwrap()
+            .quantity(),
+        first.last_qty
+    );
+
+    let mut baseline = ExecutionMassStatus::new(
+        ClientId::from("SIM"),
+        report.account_id,
+        instrument.id().venue,
+        UnixNanos::from(2_000_000),
+        None,
+    );
+    baseline.add_order_reports(vec![report.clone()]);
+    fills.reverse();
+    baseline.add_fill_reports(fills);
+    baseline.add_position_reports(vec![PositionStatusReport::new(
+        report.account_id,
+        instrument.id(),
+        if expected.is_sign_negative() {
+            PositionSide::Short
+        } else {
+            PositionSide::Long
+        },
+        Quantity::from_decimal_dp(expected.abs(), 3).unwrap(),
+        report.ts_last,
+        report.ts_init,
+        None,
+        None,
+        None,
+    )]);
+    execution_engine.reconcile_execution_mass_status(&baseline);
+    execution_engine.reconcile_execution_mass_status(&baseline);
+
+    let cache = execution_engine.cache().borrow();
+    let order = cache.order(&client_id).unwrap();
+    let replayed = OrderAny::from_events(order.events().into_iter().cloned().collect()).unwrap();
+    for state in [&*order, &replayed] {
+        assert_eq!(state.status(), status);
+        assert_eq!(state.quantity(), report.quantity);
+        assert_eq!(state.order_type(), OrderType::Limit);
+        assert!(!state.is_reduce_only());
+        assert_eq!(state.filled_qty(), filled);
+        assert_eq!(state.trade_ids().len(), 1 + remaining.len());
+        assert_eq!(
+            state.commissions().get(&Currency::from("USDT")),
+            Some(&expected_fees)
+        );
+    }
+    let positions = cache.positions_open(
+        None,
+        Some(&instrument.id()),
+        None,
+        Some(&report.account_id),
+        None,
+    );
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].signed_quantity_at_size_precision(), expected);
+    assert_eq!(positions[0].realized_pnl, Some(Money::from(realized_pnl)));
 }
 
 #[rstest]

@@ -1494,6 +1494,16 @@ impl Position {
         Decimal::try_from(self.signed_qty).unwrap_or(Decimal::ZERO)
     }
 
+    /// Returns the signed position quantity at the instrument's size precision.
+    #[must_use]
+    pub fn signed_quantity_at_size_precision(&self) -> Decimal {
+        match self.side {
+            PositionSide::Long => self.quantity.as_decimal(),
+            PositionSide::Short => -self.quantity.as_decimal(),
+            PositionSide::Flat => Decimal::ZERO,
+        }
+    }
+
     /// Returns the cumulative commissions for the position as a vector.
     #[must_use]
     pub fn commissions(&self) -> Vec<Money> {

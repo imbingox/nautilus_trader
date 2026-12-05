@@ -344,6 +344,23 @@ impl ExecutionClient for LiveExecutionClient {
         Self::generate_fill_reports(self, cmd).await
     }
 
+    #[expect(
+        clippy::await_holding_refcell_ref,
+        reason = "live report polling runs on the single-threaded node runtime"
+    )]
+    async fn generate_position_fill_reports(
+        &self,
+        cmd: GenerateFillReports,
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<FillReport>)> {
+        let result = self
+            .client
+            .borrow()
+            .generate_position_fill_reports(cmd)
+            .await;
+        self.flush_pending_instruments();
+        result
+    }
+
     async fn generate_position_status_reports(
         &self,
         cmd: &GeneratePositionStatusReports,

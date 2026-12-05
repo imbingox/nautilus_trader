@@ -337,6 +337,18 @@ pub trait ExecutionClient {
         Ok(Vec::new())
     }
 
+    /// Returns fills and any source orders already collected for position reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the scoped report query fails.
+    async fn generate_position_fill_reports(
+        &self,
+        cmd: GenerateFillReports,
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<FillReport>)> {
+        Ok((Vec::new(), self.generate_fill_reports(cmd).await?))
+    }
+
     /// Generates position status reports.
     ///
     /// # Errors

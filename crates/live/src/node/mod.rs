@@ -3321,6 +3321,7 @@ fn render_client_statuses(rows: Vec<ClientStatus>) -> String {
 mod tests {
     use std::{
         cell::{Cell, RefCell},
+        collections::BTreeMap,
         fmt::Debug,
         rc::Rc,
         sync::{
@@ -4822,6 +4823,7 @@ mod tests {
         }
 
         node.handle_position_fill_report_result(PositionFillReportResult {
+            orders: BTreeMap::new(),
             position_result,
             reports: IndexMap::from([(active_key, Vec::new())]),
             successful_keys,
@@ -4882,6 +4884,7 @@ mod tests {
         let position_result = position_report_result(&node, venue_report);
 
         node.handle_position_fill_report_result(PositionFillReportResult {
+            orders: BTreeMap::new(),
             position_result,
             reports: IndexMap::from([(key, vec![fill_report.clone()])]),
             successful_keys: IndexSet::from([key]),
@@ -4913,6 +4916,52 @@ mod tests {
     }
 
     #[rstest]
+    fn test_position_fill_report_uses_source_order_for_external_partial_cancel() {
+        let (mut node, venue, mut first) =
+            position_fill_test_fixture("ExternalPartialCancel", Quantity::from("1.0"));
+        let key = (venue.instrument_id, venue.account_id);
+        let client_id = ClientOrderId::from("external-partial");
+        first.client_order_id = Some(client_id);
+        first.venue_order_id = VenueOrderId::from("venue-partial");
+        first.last_qty = Quantity::from("0.4");
+        let mut second = first.clone();
+        second.trade_id = TradeId::from("external-final");
+        second.last_qty = Quantity::from("0.6");
+        let source = OrderStatusReport::new(
+            key.1,
+            key.0,
+            Some(client_id),
+            first.venue_order_id,
+            Some(first.order_side),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Canceled,
+            Quantity::from("2.0"),
+            Quantity::from("1.0"),
+            first.ts_event,
+            second.ts_event,
+            second.ts_init,
+            None,
+        )
+        .with_price(first.last_px);
+        let position_result = position_report_result(&node, venue);
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            orders: [((key, first.venue_order_id), source)].into(),
+            position_result,
+            reports: IndexMap::from([(key, vec![first.clone(), second.clone()])]),
+            successful_keys: IndexSet::from([key]),
+        });
+        let cache = node.kernel.cache.borrow();
+        let order = cache.order(&client_id).unwrap();
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.quantity(), Quantity::from("2.0"));
+        assert_eq!(order.filled_qty(), Quantity::from("1.0"));
+        assert_eq!(order.trade_ids().len(), 2);
+        assert!(node.exec_manager.position_contains_fill_report(&first));
+        assert!(node.exec_manager.position_contains_fill_report(&second));
+    }
+
+    #[rstest]
     fn test_position_fill_report_match_ignores_adapter_timestamp_source() {
         let (mut node, venue_report, fill_report) =
             position_fill_test_fixture("PositionFillTimestampNode", Quantity::from("1.0"));
@@ -4920,6 +4969,7 @@ mod tests {
         let position_result = position_report_result(&node, venue_report);
 
         node.handle_position_fill_report_result(PositionFillReportResult {
+            orders: BTreeMap::new(),
             position_result,
             reports: IndexMap::from([(key, vec![fill_report.clone()])]),
             successful_keys: IndexSet::from([key]),
@@ -4959,6 +5009,7 @@ mod tests {
         let position_result = position_report_result(&node, venue_report);
 
         node.handle_position_fill_report_result(PositionFillReportResult {
+            orders: BTreeMap::new(),
             position_result,
             reports: IndexMap::from([(key, vec![fill_report.clone(), later_fill_report.clone()])]),
             successful_keys: IndexSet::from([key]),
@@ -5012,6 +5063,7 @@ mod tests {
         let first_result = position_report_result(&node, venue_report.clone());
 
         node.handle_position_fill_report_result(PositionFillReportResult {
+            orders: BTreeMap::new(),
             position_result: first_result,
             reports: IndexMap::from([(key, vec![fill_report])]),
             successful_keys: IndexSet::from([key]),
@@ -5019,6 +5071,7 @@ mod tests {
 
         let fresh_result = position_report_result(&node, venue_report);
         node.handle_position_fill_report_result(PositionFillReportResult {
+            orders: BTreeMap::new(),
             position_result: fresh_result,
             reports: IndexMap::from([(key, Vec::new())]),
             successful_keys: IndexSet::from([key]),
@@ -5047,6 +5100,7 @@ mod tests {
         let position_result = position_report_result(&node, venue_report);
 
         node.handle_position_fill_report_result(PositionFillReportResult {
+            orders: BTreeMap::new(),
             position_result,
             reports: IndexMap::new(),
             successful_keys: IndexSet::new(),
@@ -5085,6 +5139,7 @@ mod tests {
         let position_result = position_report_result(&node, venue_report);
 
         node.handle_position_fill_report_result(PositionFillReportResult {
+            orders: BTreeMap::new(),
             position_result,
             reports: IndexMap::from([(key, vec![fill_report.clone()])]),
             successful_keys: IndexSet::from([key]),
@@ -5117,6 +5172,7 @@ mod tests {
         node.exec_manager.record_position_activity(key.0, key.1);
 
         node.handle_position_fill_report_result(PositionFillReportResult {
+            orders: BTreeMap::new(),
             position_result,
             reports: IndexMap::from([(key, vec![fill_report.clone()])]),
             successful_keys: IndexSet::from([key]),

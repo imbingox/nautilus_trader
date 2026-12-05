@@ -179,7 +179,7 @@ fn exact_price(value: Decimal, instrument: &InstrumentAny) -> anyhow::Result<Pri
     Ok(price)
 }
 
-fn milliseconds(value: i64) -> anyhow::Result<UnixNanos> {
+pub(super) fn milliseconds(value: i64) -> anyhow::Result<UnixNanos> {
     let value = u64::try_from(value)?;
     Ok(UnixNanos::from(value.checked_mul(1_000_000).ok_or_else(
         || anyhow::anyhow!("PAPI stream timestamp overflow"),

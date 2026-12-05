@@ -68,7 +68,8 @@ use nautilus_core::{
 use nautilus_model::{
     accounts::Account,
     enums::{
-        AccountType, ContingencyType, OmsType, OrderStatus, OrderType, PositionSide, TimeInForce,
+        AccountType, ContingencyType, OmsType, OrderSide, OrderStatus, OrderType, PositionSide,
+        TimeInForce,
     },
     events::{
         OrderAccepted, OrderDenied, OrderDeniedReason, OrderEvent, OrderEventAny, OrderFillVoided,
@@ -1201,6 +1202,27 @@ impl ExecutionEngine {
             .client_order_id
             .unwrap_or_else(|| ClientOrderId::from(report.venue_order_id.as_str()));
 
+        let initialized =
+            self.external_order_initialization(report, client_order_id, strategy_id)?;
+        let ts_now = initialized.ts_init;
+        self.materialize_external_order(
+            initialized,
+            client_order_id,
+            report.venue_order_id,
+            report.instrument_id,
+            strategy_id,
+            ts_now,
+            Some(report.order_status),
+            self.source_client_id_for_account(report.account_id, &report.instrument_id),
+        )
+    }
+
+    fn external_order_initialization(
+        &self,
+        report: &OrderStatusReport,
+        client_order_id: ClientOrderId,
+        strategy_id: StrategyId,
+    ) -> Option<OrderInitialized> {
         let trader_id = get_message_bus().borrow().trader_id;
         let ts_now = self.clock.borrow().timestamp_ns();
         let Some(order_side) = report.order_side else {
@@ -1213,7 +1235,7 @@ impl ExecutionEngine {
             return None;
         };
 
-        let initialized = match OrderInitialized::new_checked(
+        match OrderInitialized::new_checked(
             trader_id,
             strategy_id,
             report.instrument_id,
@@ -1249,23 +1271,77 @@ impl ExecutionEngine {
             None, // exec_spawn_id
             None, // tags
         ) {
-            Ok(initialized) => initialized,
+            Ok(initialized) => Some(initialized),
             Err(e) => {
                 log::error!("Failed to create external order from report: {e}");
-                return None;
+                None
             }
+        }
+    }
+
+    /// Seeds the order terms for a position backfill without inferring any execution.
+    pub fn prepare_order_for_position_fill(
+        &mut self,
+        report: &OrderStatusReport,
+        fill: &FillReport,
+        fills: &[FillReport],
+        positions: &[PositionStatusReport],
+    ) -> bool {
+        if report.venue_order_id != fill.venue_order_id
+            || report.client_order_id != fill.client_order_id
+            || report.account_id != fill.account_id
+            || report.instrument_id != fill.instrument_id
+            || report.order_side != Some(fill.order_side)
+            || fill.last_qty > report.filled_qty
+            || report.filled_qty > report.quantity
+        {
+            log::warn!(
+                "Inconsistent source order for position fill {}",
+                fill.trade_id
+            );
+            return false;
+        }
+        let existing = {
+            let cache = self.cache.borrow();
+            report
+                .client_order_id
+                .as_ref()
+                .or_else(|| cache.client_order_id(&report.venue_order_id))
+                .and_then(|id| cache.order(id))
+                .map(|o| o.clone())
         };
 
-        self.materialize_external_order(
-            initialized,
-            client_order_id,
+        if let Some(order) = existing {
+            if order.quantity() < report.quantity && order.is_fill_only_order() {
+                return self
+                    .rebuild_fill_only_order(&order, report, fills, positions)
+                    .is_some();
+            }
+            return order.instrument_id() == report.instrument_id
+                && order.account_id() == Some(report.account_id)
+                && order.venue_order_id() == Some(report.venue_order_id)
+                && order.order_side() == fill.order_side;
+        }
+        let Some(order) = self.materialize_external_order_from_status(report) else {
+            return false;
+        };
+        let accepted = OrderAccepted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
             report.venue_order_id,
-            report.instrument_id,
-            strategy_id,
-            ts_now,
-            Some(report.order_status),
-            self.source_client_id_for_account(report.account_id, &report.instrument_id),
-        )
+            report.account_id,
+            UUID4::new(),
+            report.ts_accepted,
+            self.clock.borrow().timestamp_ns(),
+            true,
+        );
+        self.handle_event(&OrderEventAny::Accepted(accepted));
+        self.cache
+            .borrow()
+            .order(&order.client_order_id())
+            .is_some_and(|order| order.status() == OrderStatus::Accepted)
     }
 
     /// Builds and registers an external order from a [`FillReport`] when no matching
@@ -1536,6 +1612,163 @@ impl ExecutionEngine {
         }
     }
 
+    fn rebuild_fill_only_order(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        fills: &[FillReport],
+        positions: &[PositionStatusReport],
+    ) -> Option<OrderAny> {
+        let OrderEventAny::Filled(retained) = order.last_event() else {
+            return None;
+        };
+
+        if order.venue_order_id() != Some(report.venue_order_id)
+            || order.account_id() != Some(report.account_id)
+            || order.instrument_id() != report.instrument_id
+            || report
+                .client_order_id
+                .is_some_and(|id| id != order.client_order_id())
+            || report.order_side != Some(order.order_side())
+            || report.filled_qty < retained.last_qty
+            || report.filled_qty > report.quantity
+            || !fills.iter().any(|fill| {
+                fill.trade_id == retained.trade_id
+                    && fill.venue_order_id == retained.venue_order_id
+                    && fill.account_id == retained.account_id
+                    && fill.instrument_id == retained.instrument_id
+                    && fill.order_side == retained.order_side
+                    && fill.last_qty == retained.last_qty
+                    && fill.last_px == retained.last_px
+                    && Some(fill.commission) == retained.commission
+                    && fill.ts_event == retained.ts_event
+                    && fill.liquidity_side == retained.liquidity_side
+                    && fill
+                        .client_order_id
+                        .is_none_or(|id| id == retained.client_order_id)
+            })
+        {
+            return None;
+        }
+        let mut trades = AHashMap::new();
+        let mut cumulative = Quantity::zero(report.filled_qty.precision);
+
+        for fill in fills
+            .iter()
+            .filter(|fill| fill.venue_order_id == report.venue_order_id)
+        {
+            if fill.instrument_id != report.instrument_id
+                || fill.account_id != report.account_id
+                || fill.order_side != retained.order_side
+                || fill.last_qty.is_zero()
+                || fill
+                    .client_order_id
+                    .is_some_and(|id| id != retained.client_order_id)
+            {
+                return None;
+            }
+
+            if let Some(previous) = trades.insert(fill.trade_id, fill) {
+                if previous.last_qty != fill.last_qty
+                    || previous.last_px != fill.last_px
+                    || previous.commission != fill.commission
+                    || previous.liquidity_side != fill.liquidity_side
+                    || previous.ts_event != fill.ts_event
+                    || previous.venue_position_id != fill.venue_position_id
+                {
+                    return None;
+                }
+            } else {
+                cumulative = cumulative.checked_add(fill.last_qty)?;
+            }
+        }
+
+        if cumulative != report.filled_qty {
+            return None;
+        }
+        let position_id = retained.position_id?;
+        let position_missing = self.cache.borrow().position(&position_id).is_none();
+        let project_only = self
+            .position_handoff_snapshots
+            .contains_key(&(report.account_id, report.instrument_id));
+        let restore_opening = position_missing && !project_only;
+        if restore_opening {
+            // A provisional reduce-only order can record a trade while declining to open
+            // a position. Restore that opening only when the venue independently confirms
+            // the full position and there is no prior local position cycle to double count.
+            let [position] = positions else { return None };
+            let cache = self.cache.borrow();
+
+            if report.reduce_only
+                || position.instrument_id != report.instrument_id
+                || position.account_id != report.account_id
+                || position.venue_position_id.is_some()
+                || !matches!(
+                    (position.position_side, retained.order_side),
+                    (PositionSide::Long, OrderSide::Buy) | (PositionSide::Short, OrderSide::Sell)
+                )
+                || position.quantity != report.filled_qty
+                || !cache
+                    .position_ids(
+                        None,
+                        Some(&report.instrument_id),
+                        None,
+                        Some(&report.account_id),
+                    )
+                    .is_empty()
+                || !cache
+                    .position_snapshot_ids(&report.instrument_id)
+                    .is_empty()
+            {
+                return None;
+            }
+        }
+        let mut init = self.external_order_initialization(
+            report,
+            order.client_order_id(),
+            order.strategy_id(),
+        )?;
+        init.causation_id = Some(order.init_event().event_id);
+        let event = OrderEventAny::Initialized(init);
+        let restored_events = if restore_opening {
+            // Preflight the replacement before creating the missing position. A retry after
+            // a cache failure will find the retained trade on that same position.
+            let mut projected = order.clone();
+            projected.apply_event(event.clone()).ok()?;
+            let instrument = self
+                .cache
+                .borrow()
+                .instrument(&report.instrument_id)
+                .cloned()?;
+            let oms_type = self.determine_oms_type(retained);
+            self.open_position(&instrument, None, false, retained.clone(), oms_type)
+                .inspect_err(|e| {
+                    log::error!("Restoring opening trade {} failed: {e}", retained.trade_id);
+                })
+                .ok()?
+        } else {
+            Vec::new()
+        };
+        let rebuilt = self
+            .cache
+            .borrow_mut()
+            .update_order(&event)
+            .inspect_err(|e| {
+                log::warn!(
+                    "Rebuilding external order {} failed: {e}",
+                    report.venue_order_id
+                );
+            })
+            .ok()?;
+        self.publish_position_events(restored_events);
+        log::info!(
+            "Rebuilt external order {} from venue terms and retained trade {}",
+            report.venue_order_id,
+            retained.trade_id
+        );
+        Some(rebuilt)
+    }
+
     /// Reconciles an [`OrderStatusReport`] paired with companion [`FillReport`]s
     /// for the same venue event.
     ///
@@ -1545,6 +1778,15 @@ impl ExecutionEngine {
     /// Adapters use this to emit ADL / liquidation / settlement events without
     /// losing real fill metadata.
     pub fn reconcile_order_with_fills(&mut self, report: &OrderStatusReport, fills: &[FillReport]) {
+        self.reconcile_order_with_fills_at_position(report, fills, &[]);
+    }
+
+    fn reconcile_order_with_fills_at_position(
+        &mut self,
+        report: &OrderStatusReport,
+        fills: &[FillReport],
+        positions: &[PositionStatusReport],
+    ) {
         msgbus::publish_any(
             MessagingSwitchboard::reconciliation_raw_order_status_report_topic(),
             report,
@@ -1586,6 +1828,25 @@ impl ExecutionEngine {
                 }
             }
             return;
+        };
+
+        // A complete venue bundle can repair a previously imported standalone fill.
+        // Require the retained execution to agree before replacing its provisional terms.
+        let order = if let Some(ref cached) = order
+            && cached.quantity() < report.quantity
+            && cached.is_fill_only_order()
+        {
+            let Some(rebuilt) = self.rebuild_fill_only_order(cached, report, fills, positions)
+            else {
+                log::warn!(
+                    "Cannot verify retained fill for order {} during reconciliation",
+                    report.venue_order_id
+                );
+                return;
+            };
+            Some(rebuilt)
+        } else {
+            order
         };
 
         // Bootstrap the external order with only OrderAccepted; defer fill events to
@@ -1751,7 +2012,7 @@ impl ExecutionEngine {
         // Sum up cached position quantities using domain types to avoid f64 precision loss
         let cached_signed_qty: Decimal = positions_open
             .iter()
-            .map(|position| Self::position_signed_decimal_qty(position))
+            .map(|position| position.signed_quantity_at_size_precision())
             .sum();
 
         log::debug!(
@@ -1822,13 +2083,14 @@ impl ExecutionEngine {
         );
 
         let order_reports = mass_status.order_reports();
+        let position_reports = mass_status.position_reports();
         let fill_reports = mass_status.fill_reports();
         let mut paired_venue_ids = AHashSet::new();
 
         // The live startup manager subsequently materializes the exact handed-off
         // current position. Do not let legacy external history create a competing
         // position while the initial mass report is being applied here first.
-        for reports in mass_status.position_reports().values() {
+        for reports in position_reports.values() {
             for report in reports {
                 let handed_off = self
                     .get_client(&mass_status.client_id)
@@ -1871,7 +2133,13 @@ impl ExecutionEngine {
             if let Some(fills) = fill_reports.get(&order_report.venue_order_id)
                 && !fills.is_empty()
             {
-                self.reconcile_order_with_fills(order_report, fills);
+                self.reconcile_order_with_fills_at_position(
+                    order_report,
+                    fills,
+                    position_reports
+                        .get(&order_report.instrument_id)
+                        .map_or(&[], Vec::as_slice),
+                );
                 paired_venue_ids.insert(order_report.venue_order_id);
             } else {
                 self.handle_order_status_report(order_report, true);
@@ -1896,7 +2164,7 @@ impl ExecutionEngine {
         self.position_handoff_snapshots.clear();
 
         log::info!(
-            "Mass status reconciliation complete: {} orders, {} fills, {} positions",
+            "Processed mass status reports: {} orders, {} fills, {} positions",
             mass_status.order_reports().len(),
             mass_status
                 .fill_reports()
@@ -4642,14 +4910,6 @@ impl ExecutionEngine {
         position.is_opposite_side(fill.order_side) && (fill.last_qty > position.quantity)
     }
 
-    fn position_signed_decimal_qty(position: &Position) -> Decimal {
-        match position.side {
-            PositionSide::Long => position.quantity.as_decimal(),
-            PositionSide::Short => -position.quantity.as_decimal(),
-            _ => Decimal::ZERO,
-        }
-    }
-
     fn position_details<'a>(positions: impl IntoIterator<Item = &'a Position>) -> String {
         positions
             .into_iter()
@@ -4658,7 +4918,7 @@ impl ExecutionEngine {
                     "{} strategy_id={} signed_qty={}",
                     position.id,
                     position.strategy_id,
-                    Self::position_signed_decimal_qty(position)
+                    position.signed_quantity_at_size_precision()
                 )
             })
             .collect::<Vec<_>>()
@@ -4979,7 +5239,7 @@ mod tests {
         let positions_open = ExecutionEngine::netting_positions_open_for_report(&cache, &report);
         let signed_qty: Decimal = positions_open
             .iter()
-            .map(|position| ExecutionEngine::position_signed_decimal_qty(position))
+            .map(|position| position.signed_quantity_at_size_precision())
             .sum();
 
         assert_eq!(positions_open.len(), 1);

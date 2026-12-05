@@ -25,7 +25,12 @@ use super::{
     market_to_limit::MarketToLimitOrder, stop_limit::StopLimitOrder, stop_market::StopMarketOrder,
     trailing_stop_limit::TrailingStopLimitOrder, trailing_stop_market::TrailingStopMarketOrder,
 };
-use crate::{events::OrderEventAny, identifiers::OrderListId, types::Price};
+use crate::{
+    enums::{OrderType, TimeInForce},
+    events::OrderEventAny,
+    identifiers::OrderListId,
+    types::Price,
+};
 
 /// Error returned when [`OrderAny::from_events`] cannot replay order events.
 #[derive(Debug, Error)]
@@ -91,7 +96,7 @@ impl OrderAny {
 
         for event in events.into_iter().skip(1) {
             order
-                .apply(event)
+                .apply_event(event)
                 .map_err(|source| OrderReplayError::ApplyFailed { source })?;
         }
 
@@ -117,13 +122,59 @@ impl OrderAny {
         }
     }
 
-    /// Assigns the order to the list identified by `id`.
+    /// Applies a cache event, including a venue correction of a fill-only initialization.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the order has no events or its first event is not `OrderInitialized`.
-    pub fn set_order_list_id(&mut self, id: OrderListId) {
-        let order: &mut OrderCore = match self {
+    /// Returns an error if the event conflicts with the order or its retained fill.
+    pub fn apply_event(&mut self, event: OrderEventAny) -> Result<(), OrderError> {
+        let OrderEventAny::Initialized(init) = &event else {
+            return self.apply(event);
+        };
+        let original = self.init_event();
+        if !init.reconciliation
+            || init.causation_id != Some(original.event_id)
+            || init.trader_id != original.trader_id
+            || init.strategy_id != original.strategy_id
+            || init.client_order_id != original.client_order_id
+            || init.instrument_id != original.instrument_id
+            || init.order_side != original.order_side
+            || init.quantity <= original.quantity
+            || !self.is_fill_only_order()
+        {
+            return Err(OrderError::AlreadyInitialized);
+        }
+
+        // Replay the retained fill only on a private order copy. Its position and fees
+        // have already been applied by the engine.
+        let mut rebuilt = Self::try_from(init.clone())?;
+        for applied in self.events().into_iter().skip(1) {
+            rebuilt.apply(applied.clone())?;
+        }
+        let mut history: Vec<_> = self.events().into_iter().cloned().collect();
+        history.push(event);
+        rebuilt.core_mut().events = history;
+        *self = rebuilt;
+        Ok(())
+    }
+
+    /// Returns whether this order has only the initialization, acceptance and single fill
+    /// produced when an external order is bootstrapped without a venue order report.
+    #[must_use]
+    pub fn is_fill_only_order(&self) -> bool {
+        // Legacy market-order construction regenerated the initialization with reconciliation
+        // cleared. Both subsequent events retain their reconciliation flags.
+        matches!(self.events().as_slice(),
+            [OrderEventAny::Initialized(init), OrderEventAny::Accepted(accepted), OrderEventAny::Filled(fill)]
+            if init.order_type == OrderType::Market
+                && init.time_in_force == TimeInForce::Ioc && init.reduce_only
+                && accepted.reconciliation && fill.reconciliation && fill.last_qty == init.quantity
+                && accepted.ts_event == fill.ts_event
+        )
+    }
+
+    fn core_mut(&mut self) -> &mut OrderCore {
+        match self {
             Self::Limit(order) => order,
             Self::LimitIfTouched(order) => order,
             Self::Market(order) => order,
@@ -133,7 +184,16 @@ impl OrderAny {
             Self::StopMarket(order) => order,
             Self::TrailingStopLimit(order) => order,
             Self::TrailingStopMarket(order) => order,
-        };
+        }
+    }
+
+    /// Assigns the order to the list identified by `id`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the order has no events or its first event is not `OrderInitialized`.
+    pub fn set_order_list_id(&mut self, id: OrderListId) {
+        let order = self.core_mut();
         let init = match order
             .events
             .first_mut()

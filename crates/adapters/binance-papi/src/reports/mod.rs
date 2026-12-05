@@ -167,7 +167,11 @@ impl ReportCollector<'_> {
             {
                 Ok(rows) => {
                     for row in rows {
-                        insert_consistent(&mut book.orders, row.order_id, row)?;
+                        if require_history {
+                            merge_recovery_order(&mut book.orders, row, self.context(symbol)?)?;
+                        } else {
+                            insert_consistent(&mut book.orders, row.order_id, row)?;
+                        }
                     }
                 }
                 Err(e) if require_history => return Err(e),
@@ -687,6 +691,44 @@ fn validate_client_identities(reports: &[OrderStatusReport]) -> anyhow::Result<(
     }
 
     Ok(())
+}
+
+// openOrders and allOrders are separate reads. The second may observe a genuine
+// execution or cancellation of the first read's working order.
+fn merge_recovery_order(
+    orders: &mut BTreeMap<i64, OrderRow>,
+    row: OrderRow,
+    ctx: ReportContext<'_>,
+) -> anyhow::Result<()> {
+    let Some(open) = orders.get(&row.order_id) else {
+        return insert_consistent(orders, row.order_id, row);
+    };
+    let earlier = order_report(open, ctx, false)?;
+    let later = order_report(&row, ctx, false)?;
+    if earlier.ts_last <= later.ts_last
+        && (earlier.filled_qty < later.filled_qty || earlier.order_status != later.order_status)
+    {
+        anyhow::ensure!(
+            earlier.order_status.is_open() || earlier.order_status.is_inflight(),
+            PapiConsistencyError
+        );
+        anyhow::ensure!(
+            earlier.filled_qty <= later.filled_qty
+                && earlier.ts_accepted == later.ts_accepted
+                && earlier.client_order_id == later.client_order_id
+                && earlier.order_side == later.order_side
+                && earlier.order_type == later.order_type
+                && earlier.time_in_force == later.time_in_force
+                && earlier.quantity == later.quantity
+                && earlier.price == later.price
+                && earlier.reduce_only == later.reduce_only
+                && earlier.post_only == later.post_only,
+            PapiConsistencyError
+        );
+        orders.insert(row.order_id, row);
+        return Ok(());
+    }
+    insert_consistent(orders, row.order_id, row)
 }
 
 fn insert_consistent<T: Serialize>(

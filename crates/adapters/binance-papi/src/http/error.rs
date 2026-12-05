@@ -106,6 +106,7 @@ impl PapiHttpError {
         matches!(
             self,
             Self::Timeout
+                | Self::Budget
                 | Self::Server(_)
                 | Self::Sdk
                 | Self::Clock

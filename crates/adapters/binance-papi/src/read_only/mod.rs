@@ -734,7 +734,7 @@ impl BinancePapiReadOnlyClient {
         venue_order_id: Option<VenueOrderId>,
         start: UnixNanos,
         end: UnixNanos,
-    ) -> anyhow::Result<Vec<FillReport>> {
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<FillReport>)> {
         let window = HistoryWindow::new(start, end)?;
         let now = self.now();
         anyhow::ensure!(end <= now, "PAPI fill query end is in the future");
@@ -765,7 +765,12 @@ impl BinancePapiReadOnlyClient {
             "PAPI cannot confirm absence of fills in the requested window"
         );
         fills.sort_by_key(|fill| (fill.ts_event, fill.trade_id));
-        Ok(fills)
+        let mut orders = snapshot.mass_status.order_reports();
+        let orders = fills
+            .iter()
+            .filter_map(|fill| orders.shift_remove(&fill.venue_order_id))
+            .collect();
+        Ok((orders, fills))
     }
 
     /// Returns current order reports, optionally filtered by instrument.

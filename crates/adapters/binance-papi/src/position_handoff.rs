@@ -237,7 +237,7 @@ impl PapiPositionHandoffConfig {
             );
             let quantity: Decimal = positions
                 .iter()
-                .map(|position| position.signed_decimal_qty())
+                .map(|position| position.signed_quantity_at_size_precision())
                 .sum();
             anyhow::ensure!(
                 quantity == report.signed_decimal_qty,

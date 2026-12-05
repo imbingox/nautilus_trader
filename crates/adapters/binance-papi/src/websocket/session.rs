@@ -45,6 +45,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     messages::{PapiWsEvent, parse_event},
+    recovery::replay_recovery_updates,
     reports::incremental_reports,
     state::{FactState, OrderDelta},
 };
@@ -141,6 +142,10 @@ pub struct BinancePapiRecoveryEvidence {
     pub recovery_generation: u64,
     /// Epoch within the current `nautilus-network` WebSocket client.
     pub transport_epoch: u64,
+    // Once a recovery has joined live reports, do not let another delivery replace a
+    // checkpoint before the engine has verified all its orders, trades and positions.
+    #[serde(skip)]
+    serialize_application: bool,
     /// Highest fact version retained by the serial account-stream state.
     pub received_fact_version: u64,
     /// Highest fact version successfully delivered to the application callback.
@@ -202,6 +207,7 @@ impl BinancePapiRecoveryEvidence {
             listen_key_generation: 0,
             recovery_generation: 0,
             transport_epoch: 0,
+            serialize_application: false,
             received_fact_version: 0,
             delivered_fact_version: 0,
             applied_fact_version: 0,
@@ -292,6 +298,7 @@ impl PapiApplicationAcknowledger {
         let evidence = self.shared.evidence.lock();
         let mut snapshot = evidence.clone();
         snapshot.received_fact_version = facts.fact_version;
+        snapshot.buffered_bytes = self.shared.queued_bytes.load(Ordering::Acquire);
         (
             snapshot,
             self.shared.transport_revision.load(Ordering::Acquire),
@@ -656,6 +663,7 @@ impl BinancePapiAccountSession {
             evidence.risk_application_failure = None;
             evidence.restriction_cause = None;
             evidence.fallback_recovery = BinancePapiFallbackRecovery::default();
+            evidence.serialize_application = false;
             evidence.received_fact_version = 0;
             evidence.delivered_fact_version = 0;
             evidence.applied_fact_version = 0;
@@ -905,6 +913,11 @@ impl SessionShared {
         }
     }
 
+    fn mark_buffer_gap(&self) {
+        self.overflowed.store(true, Ordering::Release);
+        self.record_restriction("PAPI account-stream buffer overflow".to_owned(), true, true);
+    }
+
     fn restrict(&self, issue: String) {
         self.record_restriction(issue, false, false);
     }
@@ -1033,8 +1046,7 @@ async fn build_websocket(
                 })
                 .is_err()
         {
-            frame_shared.overflowed.store(true, Ordering::Release);
-            frame_shared.restrict("PAPI account-stream buffer overflow".to_string());
+            frame_shared.mark_buffer_gap();
             return;
         }
 
@@ -1049,8 +1061,7 @@ async fn build_websocket(
             frame_shared
                 .queued_bytes
                 .fetch_sub(bytes.len(), Ordering::AcqRel);
-            frame_shared.overflowed.store(true, Ordering::Release);
-            frame_shared.restrict("PAPI account-stream buffer overflow".to_string());
+            frame_shared.mark_buffer_gap();
         }
     });
     let state_shared = Arc::clone(&shared);
@@ -1075,8 +1086,7 @@ async fn build_websocket(
             .try_send(Inbound::Transport { owner, state })
             .is_err()
         {
-            state_shared.overflowed.store(true, Ordering::Release);
-            state_shared.restrict("PAPI account-stream buffer overflow".to_string());
+            state_shared.mark_buffer_gap();
         }
     });
 
@@ -1135,6 +1145,9 @@ impl DriverContext {
             fallback.attempts = fallback.attempts.saturating_add(1);
             fallback.last_attempt_ns = Some(wall_time);
             fallback.next_attempt_ns = None;
+            // The full REST window covers the prior dropped frames. A new overflow
+            // during this attempt invalidates the replacement collection independently.
+            self.shared.overflowed.store(false, Ordering::Release);
             self.shared.restricted.store(false, Ordering::Release);
             evidence.synchronized = false;
             evidence.trading_authorized = false;
@@ -1168,7 +1181,7 @@ async fn run_driver(
             let evidence = context.shared.evidence.lock();
             context.monitor_application
                 && evidence.synchronized
-                && evidence.fallback_recovery.attempts > 0
+                && (evidence.serialize_application || evidence.fallback_recovery.attempts > 0)
                 && evidence.pending_application_fact_version.is_some()
         };
         let action = tokio::select! {
@@ -1206,7 +1219,7 @@ async fn run_driver(
 
         match action {
             Ok(InboundAction::Ignore) => continue,
-            Ok(InboundAction::RefreshRisk { signal })
+            Ok(InboundAction::RefreshRisk { signal, .. })
                 if context.risk_refresh_handler.is_some() && {
                     let evidence = context.shared.evidence.lock();
                     evidence.synchronized && evidence.risk_application_failure.is_none()
@@ -1358,6 +1371,9 @@ async fn recover_account(
                     .shared
                     .recovery_failed("listen-key replacement", &e, true);
             }
+        }
+        Err(_) if context.shared.overflowed.load(Ordering::Acquire) => {
+            context.shared.mark_buffer_gap();
         }
         Err(e) => context
             .shared
@@ -1616,40 +1632,84 @@ async fn recover(
 
         evidence.recovery_generation
     };
+    let fallback = shared.evidence.lock().fallback_recovery.attempts > 0;
     let mut stable_result = None;
 
     for round in 0..MAX_RECOVERY_ROUNDS {
         shared.facts.lock().clear_dirty_sources();
         let window_end = reader.now();
         shared.evidence.lock().window_end = Some(window_end);
-        reader.refresh_account_observations().await?;
-        let projection =
-            reader.account_projection(config.operation_timeout, config.operation_timeout)?;
+        // In a moving market take the wallet and risk observations after the history
+        // batch, so they include account notifications received during the history read.
+        let replay_round = fallback || round + 1 == MAX_RECOVERY_ROUNDS;
+        let projection = if replay_round {
+            None
+        } else {
+            reader.refresh_account_observations().await?;
+            Some(reader.account_projection(config.operation_timeout, config.operation_timeout)?)
+        };
         let snapshot = reader
             .collect_mass_status(window_start, window_end, true)
             .await?;
 
-        while let Ok(inbound) = rx.try_recv() {
+        let mut updates = Vec::new();
+        let mut account_updates = Vec::new();
+        let mut can_replay = replay_round;
+        // Take a finite prefix. Later messages remain in the bounded session queue.
+        for _ in 0..rx.len() {
+            let Ok(inbound) = rx.try_recv() else { break };
             match process_inbound(shared, symbols, inbound).map_err(anyhow::Error::msg)? {
                 InboundAction::ReplaceListenKey => {
                     return Ok(RecoveryOutcome::ReplaceListenKey);
                 }
+                InboundAction::DeliverOrder { delta, .. } if can_replay => {
+                    let instrument =
+                        context
+                            .instruments
+                            .get(&delta.order.symbol)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "PAPI recovery order is outside the instrument scope"
+                                )
+                            })?;
+                    updates.push(incremental_reports(
+                        &delta,
+                        config.account_id,
+                        instrument,
+                        window_end,
+                    )?);
+                }
+                InboundAction::RefreshRisk { positions, .. } if can_replay => {
+                    account_updates.extend(positions);
+                }
                 InboundAction::DeliverOrder { .. }
                 | InboundAction::RefreshRisk { .. }
-                | InboundAction::Recover
-                | InboundAction::Ignore => {}
+                | InboundAction::Recover => can_replay = false,
+                InboundAction::Ignore => {}
             }
         }
 
         if shared.overflowed.load(Ordering::Acquire) {
-            anyhow::bail!("PAPI account-stream buffer overflow")
+            return Err(TransientRecoveryFailure("PAPI account-stream buffer overflow").into());
         }
 
         let dirty = shared.facts.lock().has_dirty_sources();
-
-        if !dirty {
-            stable_result = Some((projection, snapshot));
+        if !replay_round && !dirty {
+            stable_result = Some((projection, snapshot, replay_round));
             break;
+        }
+
+        if replay_round && (!dirty || can_replay) {
+            let mut snapshot = snapshot;
+            if replay_recovery_updates(
+                &mut snapshot,
+                updates,
+                account_updates,
+                &context.instruments,
+            )? {
+                stable_result = Some((projection, snapshot, replay_round));
+                break;
+            }
         }
 
         if round + 1 == MAX_RECOVERY_ROUNDS {
@@ -1660,12 +1720,19 @@ async fn recover(
         }
     }
 
-    let (projection, mut snapshot) =
+    let (projection, mut snapshot, replay_round) =
         stable_result.ok_or_else(|| anyhow::anyhow!("PAPI recovery produced no stable result"))?;
 
-    if shared.evidence.lock().fallback_recovery.attempts > 0 {
+    if replay_round {
         validate_gap_fills(context, &snapshot)?;
     }
+    let projection = match projection {
+        Some(projection) => projection,
+        None => {
+            reader.refresh_account_observations().await?;
+            reader.account_projection(config.operation_timeout, config.operation_timeout)?
+        }
+    };
     validate_projection(&projection)?;
     anyhow::ensure!(
         snapshot.issues.as_slice() == [KNOWN_HISTORY_LIMITATION],
@@ -1764,6 +1831,7 @@ async fn recover(
         anyhow::bail!("Stale PAPI recovery result")
     }
 
+    evidence.serialize_application |= replay_round;
     evidence.restriction_cause = None;
     evidence.state = BinancePapiSessionState::Synchronized;
     evidence.synchronized = true;
@@ -1858,6 +1926,7 @@ enum InboundAction {
     },
     RefreshRisk {
         signal: PapiRiskRefreshSignal,
+        positions: Vec<(String, rust_decimal::Decimal, i64)>,
     },
     Recover,
     ReplaceListenKey,
@@ -1895,6 +1964,11 @@ fn process_inbound(
                     account
                         .positions
                         .iter()
+                        .map(|p| (p.symbol.clone(), p.quantity, account.transaction_time_ms))
+                        .collect(),
+                    account
+                        .positions
+                        .iter()
                         .map(|position| position.symbol.clone())
                         .collect(),
                 )),
@@ -1910,10 +1984,11 @@ fn process_inbound(
                     fact_version: application.version,
                 })
             } else if application.refresh_risk {
-                let (reason, symbols) = risk_refresh.ok_or_else(|| {
+                let (reason, positions, symbols) = risk_refresh.ok_or_else(|| {
                     "PAPI risk refresh did not come from an account event".to_string()
                 })?;
                 Ok(InboundAction::RefreshRisk {
+                    positions,
                     signal: PapiRiskRefreshSignal {
                         fact_version: application.version,
                         reason,
@@ -2420,8 +2495,11 @@ mod tests {
         websocket_task.abort();
     }
 
+    #[rstest]
+    #[case::expired_key(false)]
+    #[case::buffer_overflow(true)]
     #[tokio::test]
-    async fn failed_listen_key_replacement_recovers_on_a_quiet_stream() {
+    async fn failed_listen_key_replacement_recovers_on_a_quiet_stream(#[case] overflow: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/ws", listener.local_addr().unwrap());
         let (expire_tx, expire_rx) = tokio::sync::oneshot::channel();
@@ -2430,14 +2508,12 @@ mod tests {
             let (first, _) = listener.accept().await.unwrap();
             let mut first = accept_async(first).await.unwrap();
             expire_rx.await.unwrap();
-            first
-                .send(WsMessage::Text(
-                    json!({"e":"listenKeyExpired", "E":1_700_000_000_000_i64})
-                        .to_string()
-                        .into(),
-                ))
-                .await
-                .unwrap();
+            let message = if overflow {
+                "x".repeat(2048)
+            } else {
+                json!({"e":"listenKeyExpired", "E":1_700_000_000_000_i64}).to_string()
+            };
+            first.send(WsMessage::Text(message.into())).await.unwrap();
             let (second, _) = listener.accept().await.unwrap();
             let mut second = accept_async(second).await.unwrap();
             while second.next().await.is_some_and(|event| event.is_ok()) {}
@@ -2448,6 +2524,7 @@ mod tests {
             if request.path == "/papi/v1/listenKey"
                 && request.method == "POST"
                 && requests.fetch_add(1, Ordering::AcqRel) == 1
+                && !overflow
             {
                 Reply::raw(400, r#"{"code":-2013}"#)
             } else if request.path == "/papi/v1/balance" {
@@ -2459,6 +2536,7 @@ mod tests {
         .await;
         let mut config = testing::config(&server.url);
         config.websocket_url = url.into();
+        config.max_websocket_message_bytes = 1024;
         config.account_recovery_timeout = Duration::from_millis(200);
         let checkpoint = Arc::new(Mutex::new(None));
         let delivered = Arc::clone(&checkpoint);
@@ -2493,7 +2571,10 @@ mod tests {
         session
             .acknowledge_application(checkpoint.lock().unwrap())
             .unwrap();
-        assert_eq!(creates.load(Ordering::Acquire), 3);
+        assert_eq!(
+            creates.load(Ordering::Acquire),
+            if overflow { 2 } else { 3 }
+        );
         session.stop().await.unwrap();
         websocket.abort();
     }
