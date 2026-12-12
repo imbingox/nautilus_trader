@@ -3028,6 +3028,12 @@ mod tests {
         TradeConflict,
         StaleExecutedQuantity,
         StreamFeeConflict,
+        PositionConflict,
+        HistoryCoverage,
+        HistorySchema,
+        TradeSide,
+        ClientIdentity,
+        ObservationSchema,
     }
 
     #[rstest]
@@ -3039,6 +3045,12 @@ mod tests {
     #[case::stream_fee_conflict(RecoveryFailure::StreamFeeConflict, true, true)]
     #[case::same_millisecond_fills(RecoveryFailure::StaleExecutedQuantity, true, true)]
     #[case::conflicting_trade_during_active_trading(RecoveryFailure::TradeConflict, true, true)]
+    #[case::position_conflict(RecoveryFailure::PositionConflict, true, true)]
+    #[case::history_coverage(RecoveryFailure::HistoryCoverage, true, true)]
+    #[case::history_schema(RecoveryFailure::HistorySchema, true, true)]
+    #[case::trade_side(RecoveryFailure::TradeSide, true, true)]
+    #[case::client_identity(RecoveryFailure::ClientIdentity, true, true)]
+    #[case::observation_schema(RecoveryFailure::ObservationSchema, true, true)]
     #[tokio::test]
     async fn unavailable_account_recovers_external_fills_on_the_same_worker(
         #[case] failure: RecoveryFailure,
@@ -3064,6 +3076,13 @@ mod tests {
         let compare_fill = Arc::clone(&stream_fill_sent);
         let server = MockServer::new(move |request| {
             let phase = venue.load(Ordering::Acquire);
+            if phase == 1
+                && matches!(failure, RecoveryFailure::ObservationSchema)
+                && request.path == "/papi/v1/balance"
+            {
+                return Reply::json(&json!([false]));
+            }
+
             if phase == 1
                 && request.path == "/papi/v1/um/positionSide/dual"
                 && (matches!(failure, RecoveryFailure::AccountRead)
@@ -3098,9 +3117,35 @@ mod tests {
                         let mut position = testing::position("BTCUSDT");
                         position["positionAmt"] = json!(qty);
                         position["entryPrice"] = json!("42000.10");
+
+                        if matches!(failure, RecoveryFailure::PositionConflict)
+                            && request.params.contains_key("symbol")
+                        {
+                            let mut duplicate = position.clone();
+                            if phase == 1 {
+                                duplicate["positionAmt"] = json!("0.777");
+                            }
+                            return Reply::json(&json!([position, duplicate]));
+                        }
                         return Reply::json(&json!([position]));
                     }
                     "/papi/v1/um/openOrders" | "/papi/v1/um/allOrders" => {
+                        if phase == 1 && request.path == "/papi/v1/um/allOrders" {
+                            match failure {
+                                RecoveryFailure::HistoryCoverage => {
+                                    let start = request.params["startTime"].parse::<u64>().unwrap();
+                                    order["time"] = json!(start - 1);
+                                }
+                                RecoveryFailure::HistorySchema => return Reply::json(&json!([{}])),
+                                RecoveryFailure::ClientIdentity => {
+                                    let mut other = order.clone();
+                                    other["orderId"] = json!(43);
+                                    return Reply::json(&json!([order, other]));
+                                }
+                                _ => {}
+                            }
+                        }
+
                         if busy && phase >= 3 && request.path == "/papi/v1/um/allOrders" {
                             // The first new trade is already visible to allOrders after openOrders.
                             let time =
@@ -3134,6 +3179,11 @@ mod tests {
                         trade["commission"] = json!("-0.00000123");
 
                         if phase == 1 {
+                            if matches!(failure, RecoveryFailure::TradeSide) {
+                                trade["side"] = json!("SELL");
+                                trade["buyer"] = json!(false);
+                            }
+
                             if matches!(failure, RecoveryFailure::StreamFeeConflict) {
                                 trade["commission"] = json!("-0.00000999");
                             }
@@ -3295,7 +3345,16 @@ mod tests {
             assert!(cause.contains("/papi/v1/um/userTrades"), "{cause}");
             assert!(cause.contains("fingerprint="), "{cause}");
         } else {
-            assert!(cause.contains("/papi/v1/um/positionSide/dual"));
+            let expected = match failure {
+                RecoveryFailure::PositionConflict => "positionRisk",
+                RecoveryFailure::HistoryCoverage => "history coverage",
+                RecoveryFailure::HistorySchema => "report response schema",
+                RecoveryFailure::TradeSide => "trade and order evidence",
+                RecoveryFailure::ClientIdentity => "client identity shared",
+                RecoveryFailure::ObservationSchema => "/papi/v1/balance",
+                _ => "/papi/v1/um/positionSide/dual",
+            };
+            assert!(cause.contains(expected), "{cause}");
         }
         assert_eq!(
             failed["fallback_recovery"]["manual_intervention_required"],

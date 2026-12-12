@@ -89,9 +89,12 @@ worker retries on the fallback schedule. The failure identifies the order, trade
 timestamps in milliseconds, and how far the fill fell before creation or after the last update.
 
 A stale, missing, refreshing or inconsistently timed wallet or risk observation triggers a fresh
-collection on the fallback schedule. Identical order and trade rows in REST lists count once. Conflicting REST identities invalidate
-the collection. The worker retries the full reconciliation on the fallback schedule. The failure
-identifies the source and includes a fingerprint of the affected identity.
+collection on the fallback schedule. Identical orders, trades and scoped position rows count
+once. Conflicting positions, ambiguous history coverage, invalid commission data, inconsistent
+order and trade evidence, and undecodable REST responses invalidate the collection. The worker
+retries full reconciliation with backoff. Conflicting identities include a source and fingerprint.
+While different orders share a client order ID in the recovery window, the worker keeps
+the account restricted. Never reuse a client order ID across orders.
 
 During an outage, `fallback_recovery.unavailable_elapsed_ms` measures how long the account has
 been unavailable. The first, latest and scheduled fallback attempts appear in `first_attempt_ns`,

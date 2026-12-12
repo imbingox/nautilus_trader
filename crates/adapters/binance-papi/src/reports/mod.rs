@@ -426,12 +426,16 @@ impl ReportCollector<'_> {
             let rows: Vec<JsonObject<PositionRow>> =
                 serde_json::from_str(response.body.get()).map_err(|_| PapiSchemaError)?;
             self.charge_rows(rows.len())?;
-            anyhow::ensure!(
-                rows.len() <= 1 && rows.first().is_none_or(|row| row.0.symbol == *symbol),
-                "PAPI position response does not uniquely cover the requested symbol"
-            );
 
             if let Some(JsonObject(row)) = rows.first() {
+                anyhow::ensure!(
+                    row.symbol == *symbol && rows.iter().skip(1).all(|other| other.0 == *row),
+                    PapiConsistencyError::new(
+                        "positionRisk",
+                        "ambiguous position for the requested symbol",
+                        symbol,
+                    )
+                );
                 reports.push(position_report(row, self.context(symbol)?)?);
             } else {
                 let context = self.context(symbol)?;

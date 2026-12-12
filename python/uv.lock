@@ -64,7 +64,7 @@ wheels = [
 
 [[package]]
 name = "cairn-papi"
-version = "2.0.0rc23"
+version = "2.0.0rc24"
 source = { editable = "." }
 
 [package.optional-dependencies]

@@ -1871,8 +1871,72 @@ async fn test_invalid_venue_fails_before_any_request() {
 }
 
 #[rstest]
+#[case::identical(None)]
+#[case::different_quantity(Some(("positionAmt", json!("0.003"))))]
+#[case::different_side(Some(("positionSide", json!("LONG"))))]
+#[case::different_price(Some(("entryPrice", json!("28512.00"))))]
+#[case::different_time(Some(("updateTime", json!(TRADE_TIME))))]
+#[case::different_symbol(Some(("symbol", json!("ETHUSDT"))))]
+#[tokio::test]
+async fn scoped_position_duplicates_require_identical_evidence(
+    #[case] change: Option<(&'static str, Value)>,
+) {
+    let mut position = testing::position("BTCUSDT");
+    position["positionAmt"] = json!("0.002");
+    position["entryPrice"] = json!("28511.00");
+    let mut other = position.clone();
+    let conflict = change.is_some();
+    if let Some((field, value)) = change {
+        other[field] = value;
+    }
+    let server = MockServer::new(move |request| {
+        if request.path == "/papi/v1/um/positionRisk" {
+            Reply::json(&json!([position, other]))
+        } else {
+            testing::quiet(request)
+        }
+    })
+    .await;
+    let result = testing::client(&server, &["BTCUSDT"])
+        .generate_position_status_reports(Some(InstrumentId::from("BTCUSDT-PERP.BINANCE")))
+        .await;
+
+    if conflict {
+        let e = result.unwrap_err();
+        assert!(e.is::<crate::reports::history::PapiConsistencyError>());
+        assert!(e.to_string().contains("positionRisk"));
+    } else {
+        let positions = result.unwrap();
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].position_side, PositionSide::Long);
+        assert_eq!(
+            positions[0].quantity.as_decimal(),
+            rust_decimal_macros::dec!(0.002)
+        );
+    }
+}
+
+#[tokio::test]
+async fn observation_decode_failure_does_not_mask_permission_failure() {
+    let server = MockServer::new(|request| match request.path.as_str() {
+        "/papi/v1/balance" => Reply::raw(403, r#"{"code":-2015,"msg":"Invalid permissions"}"#),
+        "/papi/v1/account" => Reply::json(&json!([false])),
+        _ => testing::quiet(request),
+    })
+    .await;
+    let e = testing::client(&server, &["BTCUSDT"])
+        .refresh_account_observations()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        e.downcast_ref::<PapiHttpError>(),
+        Some(PapiHttpError::Authentication { .. })
+    ));
+    assert!(e.to_string().contains("/papi/v1/account"));
+}
+
+#[rstest]
 #[case(json!({}))]
-#[case(json!([testing::position("BTCUSDT"), testing::position("BTCUSDT")]))]
 #[case(json!([testing::position("ETHUSDT")]))]
 #[case(json!([{"symbol":"BTCUSDT", "positionSide":"LONG", "positionAmt":"1", "entryPrice":"28511", "updateTime":TRADE_TIME}]))]
 #[tokio::test]

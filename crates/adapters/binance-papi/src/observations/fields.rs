@@ -114,7 +114,7 @@ impl Serialize for Amount {
 }
 
 /// A checked venue timestamp. Zero is retained and does not imply a fresh observation.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct VenueTime {
     pub(crate) milliseconds: i64,
     pub(crate) nanoseconds: UnixNanos,

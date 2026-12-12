@@ -107,6 +107,7 @@ impl PapiHttpError {
             self,
             Self::Timeout
                 | Self::Budget
+                | Self::Decode
                 | Self::Server(_)
                 | Self::Sdk
                 | Self::Clock

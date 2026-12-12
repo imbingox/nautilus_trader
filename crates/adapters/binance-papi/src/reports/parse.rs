@@ -28,7 +28,10 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use thiserror::Error;
 
-use super::models::{AlgoRow, OrderRow, PositionRow, TradeRow};
+use super::{
+    history::PapiConsistencyError,
+    models::{AlgoRow, OrderRow, PositionRow, TradeRow},
+};
 use crate::observations::fields::{Field, VenueTime};
 
 #[derive(Clone, Copy, Debug)]
@@ -315,7 +318,11 @@ pub(crate) fn fill_report(
                 .ts_triggered
                 .is_none_or(|trigger| row.time.nanoseconds >= trigger)
             && row.time.nanoseconds <= order.ts_last,
-        "Inconsistent PAPI trade and order evidence"
+        PapiConsistencyError::new(
+            "order/userTrades",
+            "inconsistent trade and order evidence",
+            row.id,
+        )
     );
     let last_qty = parse_quantity(row.qty.value(), ctx.instrument)?;
     anyhow::ensure!(

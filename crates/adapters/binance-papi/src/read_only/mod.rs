@@ -301,8 +301,7 @@ impl BinancePapiReadOnlyClient {
             completed: false,
         };
         let mut failures = Vec::new();
-        let mut transient = None;
-        let mut all_transient = true;
+        let mut failure = None;
 
         for (index, source) in observation_sources().into_iter().enumerate() {
             let response = self
@@ -350,12 +349,14 @@ impl BinancePapiReadOnlyClient {
             };
 
             if let Err(e) = result {
-                if let Some(error) = e.downcast_ref::<PapiHttpError>()
-                    && error.recoverable_account_read()
-                {
-                    transient = Some(error.clone());
-                } else {
-                    all_transient = false;
+                // Successful HTTP responses can still fail observation decoding
+                let error = e
+                    .downcast_ref::<PapiHttpError>()
+                    .cloned()
+                    .unwrap_or(PapiHttpError::Decode);
+
+                if failure.is_none() || !error.recoverable_account_read() {
+                    failure = Some(error);
                 }
                 failures.push(format!("{}: {e}", source.endpoint()));
             }
@@ -373,22 +374,20 @@ impl BinancePapiReadOnlyClient {
             }
 
             refresh.completed = true;
-            return Err(e.into());
+            return Err(failure
+                .filter(|e| !e.recoverable_account_read())
+                .unwrap_or(e)
+                .into());
         }
 
         refresh.completed = true;
 
-        if all_transient && let Some(error) = transient {
+        if let Some(error) = failure {
             return Err(anyhow::Error::new(error).context(format!(
                 "PAPI observation refresh failed: {}",
                 failures.join("; ")
             )));
         }
-        anyhow::ensure!(
-            failures.is_empty(),
-            "PAPI observation refresh failed: {}",
-            failures.join("; ")
-        );
         Ok(())
     }
 

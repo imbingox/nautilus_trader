@@ -92,7 +92,7 @@ pub(crate) struct TradeRow {
     pub(crate) commission_asset: Field<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PositionRow {
     pub(crate) symbol: String,
