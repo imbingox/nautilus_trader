@@ -45,6 +45,7 @@ pub(crate) enum PapiRequest {
         symbol: String,
         start: i64,
         end: i64,
+        limit: usize,
     },
     Algo {
         symbol: String,
@@ -132,10 +133,12 @@ impl PapiRequest {
                     params.insert("origClientOrderId".to_owned(), Value::from(id.as_str()));
                 }
             }
-            Self::History { start, end, .. } => {
+            Self::History {
+                start, end, limit, ..
+            } => {
                 params.insert("startTime".to_owned(), Value::from(*start));
                 params.insert("endTime".to_owned(), Value::from(*end));
-                params.insert("limit".to_owned(), Value::from(PAGE_LIMIT));
+                params.insert("limit".to_owned(), Value::from(*limit));
             }
             Self::Algo { algo_id, .. } => {
                 params.insert("algoId".to_owned(), Value::from(*algo_id));

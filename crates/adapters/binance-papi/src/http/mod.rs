@@ -1057,7 +1057,7 @@ impl RequestBudget {
         Ok(remaining)
     }
 
-    fn charge_request(&self) -> Result<(), PapiHttpError> {
+    pub(crate) fn charge_request(&self) -> Result<(), PapiHttpError> {
         self.check()?;
         self.requests_left
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))

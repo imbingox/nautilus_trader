@@ -728,6 +728,23 @@ impl BinancePapiReadOnlyClient {
         self.collector()?.mass_status(window, require_history).await
     }
 
+    pub(crate) async fn rebuild_mass_status(
+        &self,
+        start: UnixNanos,
+        end: UnixNanos,
+    ) -> anyhow::Result<BinancePapiReadOnlySnapshot> {
+        let window = HistoryWindow::new(start, end)?;
+        anyhow::ensure!(end <= self.now(), "PAPI history end is in the future");
+        let mut collector = self.collector()?;
+        collector.rebuild = Some(crate::reports::RebuildBatch {
+            operation_timeout: self.inner.operation_timeout,
+            max_requests: self.inner.max_requests,
+            max_rows: self.inner.max_rows,
+            envelope: RequestBudget::new(Duration::from_mins(10), 10_000, 1_000_000)?,
+        });
+        collector.mass_status(window, true).await
+    }
+
     pub(crate) async fn scoped_fill_reports(
         &self,
         instrument_id: InstrumentId,
@@ -867,6 +884,7 @@ impl BinancePapiReadOnlyClient {
                 self.inner.max_rows,
             )?,
             responses: Vec::new(),
+            rebuild: None,
         })
     }
 
@@ -887,6 +905,7 @@ impl BinancePapiReadOnlyClient {
             cancel: &self.inner.cancel,
             budget: self.budget()?,
             responses: Vec::new(),
+            rebuild: None,
         })
     }
 }

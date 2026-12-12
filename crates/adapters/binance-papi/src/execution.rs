@@ -17,6 +17,7 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     future::Future,
     rc::Rc,
     sync::{
@@ -51,7 +52,7 @@ use nautilus_live::{ExecutionEventEmitter, execution::failure::CommandFailure, t
 use nautilus_model::{
     accounts::AccountAny,
     enums::{AccountType, LiquiditySide, OmsType},
-    events::AccountState,
+    events::{AccountState, OrderEventAny},
     identifiers::{AccountId, ClientId, InstrumentId, StrategyId, Venue, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
@@ -1053,9 +1054,39 @@ impl BinancePapiExecutionClient {
             && order.quantity() == report.quantity
             && order.filled_qty() >= report.filled_qty
             && (order.status() == report.order_status || order.ts_last() >= report.ts_last)
-            && fills
-                .iter()
-                .all(|fill| order.trade_ids().contains(&&fill.trade_id))
+            && Self::fills_applied(&order, fills)
+    }
+
+    fn fills_applied(order: &OrderAny, fills: &[FillReport]) -> bool {
+        if fills.is_empty() {
+            return true;
+        }
+        let events: HashMap<_, _> = order
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Filled(fill) => Some((fill.trade_id, fill)),
+                _ => None,
+            })
+            .collect();
+        let active: std::collections::HashSet<_> = order.trade_ids().into_iter().copied().collect();
+        fills.iter().all(|report| {
+            active.contains(&report.trade_id)
+                && events.get(&report.trade_id).is_some_and(|fill| {
+                    fill.venue_order_id == report.venue_order_id
+                        && fill.account_id == report.account_id
+                        && fill.instrument_id == report.instrument_id
+                        && fill.order_side == report.order_side
+                        && fill.last_qty == report.last_qty
+                        && fill.last_px == report.last_px
+                        && fill.commission == Some(report.commission)
+                        && fill.ts_event == report.ts_event
+                        && fill.liquidity_side == report.liquidity_side
+                        && report
+                            .client_order_id
+                            .is_none_or(|id| fill.client_order_id == id)
+                })
+        })
     }
 
     fn fill_report_applied(cache: &Cache, report: &FillReport) -> bool {
@@ -1068,7 +1099,7 @@ impl BinancePapiExecutionClient {
                 order.account_id() == Some(report.account_id)
                     && order.instrument_id() == report.instrument_id
                     && order.venue_order_id() == Some(report.venue_order_id)
-                    && order.trade_ids().contains(&&report.trade_id)
+                    && Self::fills_applied(&order, std::slice::from_ref(report))
             })
     }
 
@@ -1117,10 +1148,8 @@ impl BinancePapiExecutionClient {
                             .map_or(&[], Vec::as_slice),
                     )
                 });
-                let fills_applied = fill_reports
-                    .values()
-                    .flatten()
-                    .all(|fill| Self::fill_report_applied(&cache, fill));
+                // Each order above verifies its own fills; an orphan cannot be acknowledged
+                let fills_applied = fill_reports.keys().all(|id| order_reports.contains_key(id));
                 let positions_applied = report
                     .position_reports()
                     .values()
@@ -2992,15 +3021,27 @@ mod tests {
         (harness, client)
     }
 
+    #[derive(Clone, Copy)]
+    enum RecoveryFailure {
+        AccountRead,
+        FillInterval(i64),
+        TradeConflict,
+        StaleExecutedQuantity,
+        StreamFeeConflict,
+    }
+
     #[rstest]
-    #[case::account_read(None, false, false)]
-    #[case::fill_after_update(Some(-1), false, false)]
-    #[case::fill_before_creation(Some(1), false, false)]
-    #[case::retained_first_fill(None, true, false)]
-    #[case::live_trades_on_every_history_read(None, true, true)]
+    #[case::account_read(RecoveryFailure::AccountRead, false, false)]
+    #[case::fill_after_update(RecoveryFailure::FillInterval(-1), false, false)]
+    #[case::fill_before_creation(RecoveryFailure::FillInterval(1), false, false)]
+    #[case::retained_first_fill(RecoveryFailure::AccountRead, true, false)]
+    #[case::live_trades_on_every_history_read(RecoveryFailure::AccountRead, true, true)]
+    #[case::stream_fee_conflict(RecoveryFailure::StreamFeeConflict, true, true)]
+    #[case::same_millisecond_fills(RecoveryFailure::StaleExecutedQuantity, true, true)]
+    #[case::conflicting_trade_during_active_trading(RecoveryFailure::TradeConflict, true, true)]
     #[tokio::test]
     async fn unavailable_account_recovers_external_fills_on_the_same_worker(
-        #[case] order_offset_ms: Option<i64>,
+        #[case] failure: RecoveryFailure,
         #[case] retained_first_fill: bool,
         #[case] busy: bool,
     ) {
@@ -3019,16 +3060,20 @@ mod tests {
         let overlapping_reads = Arc::new(AtomicUsize::new(0));
         let overlaps = Arc::clone(&overlapping_reads);
         let first_live_time = AtomicU64::new(0);
+        let stream_fill_sent = Arc::new(AtomicBool::new(false));
+        let compare_fill = Arc::clone(&stream_fill_sent);
         let server = MockServer::new(move |request| {
             let phase = venue.load(Ordering::Acquire);
             if phase == 1
-                && order_offset_ms.is_none()
                 && request.path == "/papi/v1/um/positionSide/dual"
+                && (matches!(failure, RecoveryFailure::AccountRead)
+                    || (matches!(failure, RecoveryFailure::StreamFeeConflict)
+                        && !compare_fill.load(Ordering::Acquire)))
             {
                 return Reply::raw(400, r#"{"code":-2013,"msg":"Order does not exist"}"#);
             }
 
-            if phase >= 2 || (phase == 1 && order_offset_ms.is_some()) {
+            if phase >= 2 || (phase == 1 && !matches!(failure, RecoveryFailure::AccountRead)) {
                 let qty = if phase <= 2 { "0.001" } else { "0.002" };
                 let mut order = testing::order();
                 order["orderId"] = json!(42);
@@ -3038,8 +3083,10 @@ mod tests {
                 order["executedQty"] = json!(qty);
                 order["price"] = json!("42000.10");
                 order["avgPrice"] = json!("42000.10");
-                let order_ms = if phase == 1 {
-                    now_ms.checked_add_signed(order_offset_ms.unwrap()).unwrap()
+                let order_ms = if phase == 1
+                    && let RecoveryFailure::FillInterval(offset) = failure
+                {
+                    now_ms.checked_add_signed(offset).unwrap()
                 } else {
                     now_ms
                 };
@@ -3062,6 +3109,15 @@ mod tests {
                             order["executedQty"] = json!("0.003");
                             order["updateTime"] = json!(time);
                         }
+
+                        if phase >= 2 && matches!(failure, RecoveryFailure::TradeConflict) {
+                            let mut working = testing::order();
+                            working["orderId"] = json!(43);
+                            working["clientOrderId"] = json!("external-2");
+                            working["time"] = json!(now_ms);
+                            working["updateTime"] = json!(now_ms);
+                            return Reply::json(&json!([order, working]));
+                        }
                         return Reply::json(&json!([order]));
                     }
                     "/papi/v1/um/order" => return Reply::json(&order),
@@ -3078,6 +3134,21 @@ mod tests {
                         trade["commission"] = json!("-0.00000123");
 
                         if phase == 1 {
+                            if matches!(failure, RecoveryFailure::StreamFeeConflict) {
+                                trade["commission"] = json!("-0.00000999");
+                            }
+
+                            if matches!(failure, RecoveryFailure::StaleExecutedQuantity) {
+                                let mut other = trade.clone();
+                                other["id"] = json!(8);
+                                return Reply::json(&json!([trade, other]));
+                            }
+
+                            if matches!(failure, RecoveryFailure::TradeConflict) {
+                                let mut other = trade.clone();
+                                other["qty"] = json!("0.002");
+                                return Reply::json(&json!([trade, other]));
+                            }
                             return Reply::json(&json!([trade]));
                         }
 
@@ -3090,7 +3161,7 @@ mod tests {
                         }
                         let mut next_trade = trade.clone();
                         next_trade["id"] = json!(8);
-                        let mut reply = Reply::json(&json!([trade, next_trade]));
+                        let mut reply = Reply::json(&json!([trade, next_trade, next_trade]));
 
                         if retained_first_fill {
                             let read = overlaps.fetch_add(1, Ordering::Relaxed);
@@ -3203,7 +3274,7 @@ mod tests {
         let failed = reader.snapshot();
         assert_eq!(failed["account_state_current"], false);
         let cause = failed["restriction_cause"].as_str().unwrap();
-        if let Some(offset) = order_offset_ms {
+        if let RecoveryFailure::FillInterval(offset) = failure {
             let order_ms = now_ms.checked_add_signed(offset).unwrap();
             let boundary = if offset < 0 {
                 "after order update"
@@ -3215,6 +3286,14 @@ mod tests {
             assert!(cause.contains(&format!(
                 "order.time={order_ms} order.updateTime={order_ms} trade.time={now_ms}"
             )));
+        } else if matches!(failure, RecoveryFailure::StaleExecutedQuantity) {
+            assert!(
+                cause.contains("fills exceed the linked order's executed quantity"),
+                "{cause}"
+            );
+        } else if matches!(failure, RecoveryFailure::TradeConflict) {
+            assert!(cause.contains("/papi/v1/um/userTrades"), "{cause}");
+            assert!(cause.contains("fingerprint="), "{cause}");
         } else {
             assert!(cause.contains("/papi/v1/um/positionSide/dual"));
         }
@@ -3223,6 +3302,7 @@ mod tests {
             false
         );
         updates.send(fill.to_string()).unwrap();
+        stream_fill_sent.store(true, Ordering::Release);
         assert!(
             harness
                 .pump_until(Duration::from_secs(30), |_| {
@@ -3237,6 +3317,21 @@ mod tests {
         );
         let retry = reader.snapshot();
         let fallback = &retry["fallback_recovery"];
+
+        if matches!(failure, RecoveryFailure::StreamFeeConflict) {
+            assert!(
+                fallback["last_failure"]
+                    .as_str()
+                    .unwrap()
+                    .contains("userTrades/private stream")
+            );
+            assert_eq!(fallback["manual_intervention_required"], false);
+        }
+        assert!(fallback["unavailable_elapsed_ms"].as_u64().unwrap() >= 350);
+        assert!(
+            fallback["first_attempt_ns"].as_u64().unwrap()
+                < fallback["last_attempt_ns"].as_u64().unwrap()
+        );
         assert!(
             fallback["next_attempt_ns"].as_u64().unwrap()
                 - fallback["last_attempt_ns"].as_u64().unwrap()
@@ -3294,6 +3389,12 @@ mod tests {
             assert_eq!(overlapping_reads.load(Ordering::Relaxed), 1);
         }
         let recovered = reader.snapshot();
+        assert!(
+            recovered["fallback_recovery"]["last_recovered_outage_ms"]
+                .as_u64()
+                .unwrap()
+                >= 350
+        );
         assert_eq!(
             recovered["session_generation"],
             failed["session_generation"]
@@ -3302,6 +3403,11 @@ mod tests {
         let id = ClientOrderId::from("client-1");
         {
             let cache = harness.cache().borrow();
+            if matches!(failure, RecoveryFailure::TradeConflict) {
+                let working = cache.order(&ClientOrderId::from("external-2")).unwrap();
+                assert_eq!(working.status(), OrderStatus::Accepted);
+                assert_eq!(working.filled_qty().as_decimal(), Decimal::ZERO);
+            }
             let order = cache.order(&id).unwrap();
             assert_eq!(order.status(), OrderStatus::PartiallyFilled);
             assert_eq!(order.trade_ids().len(), if busy { 5 } else { 2 });

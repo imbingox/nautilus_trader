@@ -29,6 +29,7 @@ use nautilus_common::live::dst::time::{self, Instant};
 use nautilus_core::UnixNanos;
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
+    enums::LiquiditySide,
     events::AccountState,
     identifiers::{AccountId, InstrumentId},
     instruments::{Instrument, InstrumentAny},
@@ -55,7 +56,7 @@ use crate::{
         BinancePapiAccountProjection, BinancePapiProjectionStatus, BinancePapiReadOnlyClient,
         BinancePapiReadOnlyConfig, BinancePapiReadOnlySnapshot,
     },
-    reports::{FillIntervalError, KNOWN_HISTORY_LIMITATION},
+    reports::{FillIntervalError, KNOWN_HISTORY_LIMITATION, history::PapiConsistencyError},
 };
 
 const MAX_RECOVERY_ROUNDS: u32 = 3;
@@ -88,27 +89,50 @@ pub struct BinancePapiFallbackRecovery {
     pub manual_intervention_required: bool,
     /// Number of fallback attempts in the current outage.
     pub attempts: u32,
+    /// Wall-clock time when the first attempt of the most recent fallback began.
+    pub first_attempt_ns: Option<UnixNanos>,
+    /// Total unavailability through confirmation of the last successful fallback.
+    pub last_recovered_outage_ms: Option<u128>,
     /// Wall-clock time of the most recent fallback attempt.
     pub last_attempt_ns: Option<UnixNanos>,
     /// Wall-clock time of the scheduled fallback attempt.
     pub next_attempt_ns: Option<UnixNanos>,
     /// Most recent failure, including its recovery stage.
     pub last_failure: Option<String>,
-    #[serde(skip)]
+    #[serde(
+        rename = "unavailable_elapsed_ms",
+        serialize_with = "serialize_elapsed_ms"
+    )]
     unavailable_since: Option<Instant>,
     #[serde(skip)]
     retry_at: Option<Instant>,
     #[serde(skip)]
     replace_transport: bool,
+    #[serde(skip)]
+    rebuild_in_pages: bool,
 }
 
 impl BinancePapiFallbackRecovery {
     fn mark_current(&mut self) {
+        if self.attempts > 0 {
+            self.last_recovered_outage_ms =
+                self.unavailable_since.map(|at| at.elapsed().as_millis());
+        }
+        self.rebuild_in_pages = false;
         self.unavailable_since = None;
         self.retry_at = None;
         self.next_attempt_ns = None;
         self.attempts = 0;
     }
+}
+
+fn serialize_elapsed_ms<S: serde::Serializer>(
+    since: &Option<Instant>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    since
+        .map(|at| at.elapsed().as_millis())
+        .serialize(serializer)
 }
 
 /// Typed recovery evidence passed to issue #5 without collapsing it into mass status.
@@ -925,6 +949,7 @@ impl SessionShared {
     fn recovery_failed(&self, stage: &str, e: &anyhow::Error, replace_transport: bool) {
         let retryable = e.is::<TransientRecoveryFailure>()
             || e.is::<FillIntervalError>()
+            || e.is::<PapiConsistencyError>()
             || e.downcast_ref::<PapiHttpError>()
                 .is_some_and(PapiHttpError::recoverable_account_read);
         self.record_restriction(format!("{stage}: {e}"), retryable, replace_transport);
@@ -934,7 +959,9 @@ impl SessionShared {
         let mut evidence = self.evidence.lock();
         self.restricted.store(true, Ordering::Release);
 
-        if evidence.restriction_cause.is_none() {
+        let first_failure = evidence.restriction_cause.is_none();
+
+        if first_failure {
             log::error!("PAPI account updates stopped; cached positions may be stale: {issue}");
             evidence.restriction_cause = Some(issue.clone());
         }
@@ -953,7 +980,7 @@ impl SessionShared {
         evidence.trading_authorized = false;
         self.transport_revision.fetch_add(1, Ordering::AcqRel);
 
-        if !evidence.issues.contains(&issue) {
+        if (first_failure || !retryable) && !evidence.issues.contains(&issue) {
             evidence.issues.push(issue);
         }
     }
@@ -1142,6 +1169,10 @@ impl DriverContext {
             if !delay.is_zero() {
                 return None;
             }
+
+            if fallback.attempts == 0 {
+                fallback.first_attempt_ns = Some(wall_time);
+            }
             fallback.attempts = fallback.attempts.saturating_add(1);
             fallback.last_attempt_ns = Some(wall_time);
             fallback.next_attempt_ns = None;
@@ -1175,6 +1206,34 @@ async fn run_driver(
     cancel: CancellationToken,
 ) {
     loop {
+        let (capacity_paused, awaiting_rollover_ack) = {
+            let mut facts = context.shared.facts.lock();
+            let evidence = context.shared.evidence.lock();
+
+            if evidence.synchronized {
+                let applied = if context.monitor_application {
+                    evidence.applied_fact_version
+                } else {
+                    facts.fact_version
+                };
+                facts.finish_rollover(applied);
+            }
+            (
+                facts.needs_rollover(),
+                facts.pending_rollover.is_some() && evidence.synchronized,
+            )
+        };
+
+        if capacity_paused
+            && !awaiting_rollover_ack
+            && !context.shared.restricted.load(Ordering::Acquire)
+        {
+            context.shared.record_restriction(
+                "PAPI account-stream fact retention requires a new baseline".to_owned(),
+                true,
+                false,
+            );
+        }
         let deadline = context.fallback_deadline(false);
         // Keep later deltas from replacing a fallback mass-status checkpoint before engine application
         let awaiting_baseline = {
@@ -1210,8 +1269,8 @@ async fn run_driver(
                 }
                 continue;
             }
-            () = context.shared.request_baseline.notified(), if !awaiting_baseline => Ok(InboundAction::Recover),
-            inbound = rx.recv(), if !awaiting_baseline => {
+            () = context.shared.request_baseline.notified(), if !awaiting_baseline && !capacity_paused => Ok(InboundAction::Recover),
+            inbound = rx.recv(), if !awaiting_baseline && !capacity_paused => {
                 let Some(inbound) = inbound else { break };
                 process_inbound(&context.shared, &context.symbols, inbound)
             }
@@ -1281,6 +1340,9 @@ async fn run_driver(
         let mut replace_owner = false;
 
         loop {
+            if context.shared.facts.lock().needs_rollover() {
+                break;
+            }
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
@@ -1323,7 +1385,9 @@ async fn run_driver(
             }
         }
 
-        if context.shared.restricted.load(Ordering::Acquire) {
+        if context.shared.restricted.load(Ordering::Acquire)
+            || context.shared.facts.lock().needs_rollover()
+        {
             continue;
         }
 
@@ -1351,18 +1415,8 @@ async fn recover_account(
     match result {
         Ok(RecoveryOutcome::Synchronized) => {}
         Ok(RecoveryOutcome::Superseded) => {
-            if context.shared.evidence.lock().transport_connected
-                && context
-                    .tx
-                    .try_send(Inbound::Transport {
-                        owner: context.shared.current_owner.load(Ordering::Acquire),
-                        state: SocketState::Connected,
-                    })
-                    .is_err()
-            {
-                context
-                    .shared
-                    .restrict("PAPI recovery trigger queue overflow".to_string());
+            if context.shared.evidence.lock().transport_connected {
+                context.shared.request_baseline.notify_one();
             }
         }
         Ok(RecoveryOutcome::ReplaceListenKey) => {
@@ -1617,11 +1671,18 @@ async fn recover(
         .unavailable_since
         .map_or(Duration::ZERO, |since| since.elapsed());
     let lookback_ns = u64::try_from(config.recovery_lookback.max(outage).as_nanos())?;
-    let window_start = window_end
+    let mut window_start: UnixNanos = window_end
         .as_u64()
         .checked_sub(lookback_ns)
         .ok_or_else(|| anyhow::anyhow!("PAPI recovery lookback exceeds timestamp bounds"))?
         .into();
+    {
+        let facts = shared.facts.lock();
+        let applied = shared.evidence.lock().applied_fact_version;
+        for (_, fill) in facts.fills_after(applied) {
+            window_start = window_start.min(super::reports::milliseconds(fill.trade_time_ms)?);
+        }
+    }
     let recovery_generation = {
         let mut evidence = shared.evidence.lock();
         evidence.recovery_generation = evidence
@@ -1641,22 +1702,39 @@ async fn recover(
         shared.evidence.lock().window_end = Some(window_end);
         // In a moving market take the wallet and risk observations after the history
         // batch, so they include account notifications received during the history read.
-        let replay_round = fallback || round + 1 == MAX_RECOVERY_ROUNDS;
+        let replay_round =
+            fallback || round + 1 == MAX_RECOVERY_ROUNDS || shared.facts.lock().needs_rollover();
         let projection = if replay_round {
             None
         } else {
             reader.refresh_account_observations().await?;
             Some(reader.account_projection(config.operation_timeout, config.operation_timeout)?)
         };
-        let snapshot = reader
-            .collect_mass_status(window_start, window_end, true)
-            .await?;
+        let paged = fallback && shared.evidence.lock().fallback_recovery.rebuild_in_pages;
+        let snapshot = if paged {
+            reader.rebuild_mass_status(window_start, window_end).await?
+        } else {
+            reader
+                .collect_mass_status(window_start, window_end, true)
+                .await
+                .inspect_err(|e| {
+                    if matches!(
+                        e.downcast_ref::<PapiHttpError>(),
+                        Some(PapiHttpError::Budget)
+                    ) {
+                        shared.evidence.lock().fallback_recovery.rebuild_in_pages = true;
+                    }
+                })?
+        };
 
         let mut updates = Vec::new();
         let mut account_updates = Vec::new();
         let mut can_replay = replay_round;
         // Take a finite prefix. Later messages remain in the bounded session queue.
         for _ in 0..rx.len() {
+            if shared.facts.lock().needs_rollover() {
+                break;
+            }
             let Ok(inbound) = rx.try_recv() else { break };
             match process_inbound(shared, symbols, inbound).map_err(anyhow::Error::msg)? {
                 InboundAction::ReplaceListenKey => {
@@ -1723,9 +1801,7 @@ async fn recover(
     let (projection, mut snapshot, replay_round) =
         stable_result.ok_or_else(|| anyhow::anyhow!("PAPI recovery produced no stable result"))?;
 
-    if replay_round {
-        validate_gap_fills(context, &snapshot)?;
-    }
+    validate_gap_fills(context, &snapshot)?;
     let projection = match projection {
         Some(projection) => projection,
         None => {
@@ -1814,7 +1890,7 @@ async fn recover(
     } else {
         0
     };
-    let facts = shared.facts.lock();
+    let mut facts = shared.facts.lock();
     let mut evidence = shared.evidence.lock();
 
     if shared.transport_revision.load(Ordering::Acquire) != transport_revision
@@ -1831,6 +1907,10 @@ async fn recover(
         anyhow::bail!("Stale PAPI recovery result")
     }
 
+    if facts.needs_rollover() {
+        let cutoff = i64::try_from(snapshot.window_end.as_u64() / 1_000_000)?;
+        facts.pending_rollover = Some((fact_version, cutoff));
+    }
     evidence.serialize_application |= replay_round;
     evidence.restriction_cause = None;
     evidence.state = BinancePapiSessionState::Synchronized;
@@ -1874,7 +1954,8 @@ fn validate_gap_fills(
         .collect();
     let facts = context.shared.facts.lock();
     let applied = context.shared.evidence.lock().applied_fact_version;
-    for (symbol, observed) in facts.fills_after(applied) {
+    for (order, observed) in facts.fills_after(applied) {
+        let symbol = &order.symbol;
         let instrument = context
             .instruments
             .get(symbol)
@@ -1883,12 +1964,32 @@ fn validate_gap_fills(
         let report = fills.get(&key).ok_or(TransientRecoveryFailure(
             "PAPI trade history is missing a private-stream fill",
         ))?;
+        let (family, id) = crate::reports::parse::decode_order_id(report.venue_order_id, symbol)?;
+        // REST normalizes a verified conditional child to its algo parent's identities
+        let linked = family == crate::reports::parse::OrderFamily::Algo
+            || (id == order.order_id
+                && report
+                    .client_order_id
+                    .is_some_and(|id| id.as_str() == order.client_order_id));
+        let liquidity = if observed.maker {
+            LiquiditySide::Maker
+        } else {
+            LiquiditySide::Taker
+        };
         anyhow::ensure!(
-            report.last_qty.as_decimal() == observed.quantity
+            linked
+                && report.order_side == order.side
+                && report.ts_event == super::reports::milliseconds(observed.trade_time_ms)?
+                && report.liquidity_side == liquidity
+                && report.last_qty.as_decimal() == observed.quantity
                 && report.last_px.as_decimal() == observed.price
                 && report.commission.as_decimal() == observed.commission
                 && report.commission.currency.code.as_str() == observed.commission_asset,
-            "PAPI trade history conflicts with a private-stream fill"
+            PapiConsistencyError::new(
+                "userTrades/private stream",
+                "conflicting fill evidence",
+                observed.trade_id
+            )
         );
     }
     Ok(())
@@ -1896,21 +1997,44 @@ fn validate_gap_fills(
 
 fn validate_projection(projection: &BinancePapiAccountProjection) -> anyhow::Result<()> {
     anyhow::ensure!(
-        projection.wallet_status == BinancePapiProjectionStatus::Available,
-        "PAPI wallet projection is unavailable: {:?}: {}",
-        projection.wallet_status,
-        projection.wallet_issues.join("; ")
-    );
-    anyhow::ensure!(
-        projection.risk_status == BinancePapiProjectionStatus::Available,
-        "PAPI risk projection is unavailable: {:?}: {}",
-        projection.risk_status,
-        projection.risk_issues.join("; ")
-    );
-    anyhow::ensure!(
         !projection.trading_authorized,
         "PAPI issue #4 projection cannot authorize trading"
     );
+    let mut transient = None;
+
+    for (source, status, issues) in [
+        (
+            "wallet",
+            projection.wallet_status,
+            &projection.wallet_issues,
+        ),
+        ("risk", projection.risk_status, &projection.risk_issues),
+    ] {
+        if status == BinancePapiProjectionStatus::Available {
+            continue;
+        }
+        let detail = format!(
+            "PAPI {source} projection is unavailable: {status:?}: {}",
+            issues.join("; ")
+        );
+
+        match status {
+            BinancePapiProjectionStatus::Inconsistent
+            | BinancePapiProjectionStatus::Missing
+            | BinancePapiProjectionStatus::Stale
+            | BinancePapiProjectionStatus::Refreshing => {
+                transient.get_or_insert(detail);
+            }
+            _ => anyhow::bail!(detail),
+        }
+    }
+
+    if let Some(detail) = transient {
+        return Err(anyhow::Error::new(TransientRecoveryFailure(
+            "PAPI account observations require a fresh collection",
+        ))
+        .context(detail));
+    }
     Ok(())
 }
 
@@ -2046,6 +2170,54 @@ mod tests {
 
     use super::*;
     use crate::testing::{self, MockServer, Reply};
+
+    #[rstest]
+    #[case(
+        BinancePapiProjectionStatus::Stale,
+        BinancePapiProjectionStatus::Available,
+        true
+    )]
+    #[case(
+        BinancePapiProjectionStatus::Available,
+        BinancePapiProjectionStatus::Refreshing,
+        true
+    )]
+    #[case(
+        BinancePapiProjectionStatus::Inconsistent,
+        BinancePapiProjectionStatus::Missing,
+        true
+    )]
+    #[case(
+        BinancePapiProjectionStatus::Stale,
+        BinancePapiProjectionStatus::Unsupported,
+        false
+    )]
+    #[case(
+        BinancePapiProjectionStatus::Failed,
+        BinancePapiProjectionStatus::Available,
+        false
+    )]
+    fn projection_recovery_requires_fresh_supported_sources(
+        #[case] wallet_status: BinancePapiProjectionStatus,
+        #[case] risk_status: BinancePapiProjectionStatus,
+        #[case] retryable: bool,
+    ) {
+        let projection = BinancePapiAccountProjection {
+            account_id: AccountId::from("BINANCE-001"),
+            account_state: None,
+            wallet_status,
+            wallet_issues: vec!["wallet source".into()],
+            risk_status,
+            risk_issues: vec!["risk source".into()],
+            source_generations: Vec::new(),
+            wallet_collection_span_ns: None,
+            risk_collection_span_ns: None,
+            trading_authorized: false,
+        };
+        let e = validate_projection(&projection).unwrap_err();
+        assert_eq!(e.is::<TransientRecoveryFailure>(), retryable);
+        assert!(e.to_string().contains("source"));
+    }
 
     fn test_session(
         config: &BinancePapiReadOnlyConfig,
@@ -2290,6 +2462,104 @@ mod tests {
             })
         );
         websocket_task.abort();
+    }
+
+    #[tokio::test]
+    async fn full_fact_store_rebuilds_in_pages_before_releasing_queued_frames() {
+        let (url, frames, socket, _) = websocket_server(partial_account_event()).await;
+        let active = Arc::new(AtomicBool::new(false));
+        let venue = Arc::clone(&active);
+        let now = AtomicTime::default().get_time_ns().as_u64() / 1_000_000;
+        let server = MockServer::new(move |request| {
+            if venue.load(Ordering::Acquire)
+                && request.params.contains_key("symbol")
+                && matches!(
+                    request.path.as_str(),
+                    "/papi/v1/um/openOrders" | "/papi/v1/um/allOrders"
+                )
+            {
+                let rows: Vec<_> = (1..=11)
+                    .map(|id| {
+                        let mut row = testing::order();
+                        row["orderId"] = json!(id);
+                        row["clientOrderId"] = json!(format!("external-{id}"));
+                        row["time"] = json!(now);
+                        row["updateTime"] = json!(now);
+                        row
+                    })
+                    .collect();
+                Reply::json(&json!(rows))
+            } else if request.path == "/papi/v1/balance" {
+                Reply::json(&testing::supported_balances())
+            } else {
+                testing::quiet(request)
+            }
+        })
+        .await;
+        let mut config = testing::config(&server.url);
+        config.websocket_url = url.into();
+        config.max_rows = 12;
+        config.account_recovery_timeout = Duration::from_secs(1);
+        let (baselines, mut snapshots) = tokio::sync::mpsc::unbounded_channel();
+        let count = Arc::new(AtomicUsize::new(0));
+        let delivered = Arc::clone(&count);
+        let mut session = test_session(
+            &config,
+            Arc::new(move |bundle| {
+                baselines
+                    .send((
+                        bundle.checkpoint,
+                        bundle.snapshot.mass_status.order_reports().len(),
+                    ))
+                    .unwrap();
+                Ok(())
+            }),
+            Arc::new(move |_| {
+                delivered.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+            None,
+        );
+        session.start().await.unwrap();
+        let (initial, _) = snapshots.recv().await.unwrap();
+        session.acknowledge_application(initial).unwrap();
+        active.store(true, Ordering::Release);
+        let mut event: serde_json::Value = serde_json::from_str(&order_trade_event()).unwrap();
+        event["T"] = json!(now);
+        event["E"] = json!(now);
+        event["o"]["S"] = json!("SELL");
+        event["o"]["p"] = json!("28511.00");
+        event["o"]["x"] = json!("NEW");
+        event["o"]["X"] = json!("NEW");
+        for field in ["ap", "z", "l", "L"] {
+            event["o"][field] = json!("0");
+        }
+        event["o"]["t"] = json!(0);
+
+        for id in 1..=11 {
+            event["o"]["i"] = json!(id);
+            event["o"]["c"] = json!(format!("external-{id}"));
+            frames.send(event.to_string()).unwrap();
+        }
+        let (checkpoint, orders) = tokio::time::timeout(Duration::from_secs(30), snapshots.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(orders, 11);
+        assert_eq!(session.evidence().retained_facts, 11);
+        assert!(session.evidence().fallback_recovery.attempts >= 2);
+        frames.send(event.to_string()).unwrap();
+        session.acknowledge_application(checkpoint).unwrap();
+        let (replay, _) = tokio::time::timeout(Duration::from_secs(30), snapshots.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        session.acknowledge_application(replay).unwrap();
+        assert_eq!(count.load(Ordering::Acquire), 11);
+        assert_eq!(session.evidence().retained_facts, 1);
+        assert!(replay.fact_version > checkpoint.fact_version);
+        session.stop().await.unwrap();
+        socket.abort();
     }
 
     #[rstest]

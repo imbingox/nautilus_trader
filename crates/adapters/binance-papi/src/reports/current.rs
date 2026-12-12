@@ -38,7 +38,7 @@ use parking_lot::Mutex;
 use super::{
     InstrumentScope, ReportCollector, SymbolReports,
     history::{PapiConsistencyError, PapiSchemaError},
-    insert_algo, insert_consistent,
+    insert_consistent,
     models::{AlgoRow, OrderRow, PositionRow},
     parse::{position_report, validate_symbol},
     validate_client_identities,
@@ -79,10 +79,10 @@ impl ReportCollector<'_> {
                         | BinanceOrderStatus::PendingNew
                         | BinanceOrderStatus::PartiallyFilled
                         | BinanceOrderStatus::PendingCancel
-                ) && book.open_orders.insert(row.order_id),
-                PapiConsistencyError
+                ),
+                PapiConsistencyError::new("openOrders", "unexpected order status", row.order_id)
             );
-            insert_consistent(&mut book.orders, row.order_id, row)?;
+            insert_consistent(&mut book.orders, row.order_id, row, "openOrders")?;
         }
 
         for row in algos {
@@ -94,10 +94,10 @@ impl ReportCollector<'_> {
                     BinanceAlgoStatus::New
                         | BinanceAlgoStatus::Triggering
                         | BinanceAlgoStatus::Triggered
-                ) && book.open_algos.insert(row.algo_id),
-                PapiConsistencyError
+                ),
+                PapiConsistencyError::new("openAlgoOrders", "unexpected algo status", row.algo_id)
             );
-            insert_algo(&mut book.algos, row)?;
+            insert_consistent(&mut book.algos, row.algo_id, row, "openAlgoOrders")?;
         }
 
         self.prepare_instruments(&books.keys().cloned().collect(), instruments)

@@ -13,14 +13,14 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::BTreeMap, fmt::Display};
 
 use nautilus_core::UnixNanos;
 use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 use super::{
-    ReportCollector,
+    ReportCollector, insert_consistent,
     models::{AlgoRow, OrderRow, TradeRow},
     parse::commission,
 };
@@ -67,6 +67,10 @@ impl ReportCollector<'_> {
         symbol: &str,
         window: HistoryWindow,
     ) -> anyhow::Result<Vec<T>> {
+        let limit = self
+            .rebuild
+            .as_ref()
+            .map_or(PAGE_LIMIT, |batch| PAGE_LIMIT.min(batch.max_rows));
         let mut result = BTreeMap::<i64, T>::new();
         let mut first = window.first_ms;
 
@@ -80,36 +84,24 @@ impl ReportCollector<'_> {
                     symbol: symbol.to_owned(),
                     start: lo,
                     end: hi,
+                    limit,
                 };
                 let page: Vec<T> = self.rows(&request).await?;
-                anyhow::ensure!(page.len() <= PAGE_LIMIT, PapiCoverageError);
-                let mut page_ids = BTreeSet::new();
+                anyhow::ensure!(page.len() <= limit, PapiCoverageError);
+                let saturated = page.len() == limit;
 
-                for row in &page {
-                    // Validate fees even on saturated pages which will be split
+                for row in page {
+                    // Validate even saturated pages before splitting the interval
                     row.validate()?;
-                    anyhow::ensure!(row.symbol() == symbol, PapiConsistencyError);
                     anyhow::ensure!(
-                        row.id() > 0 && page_ids.insert(row.id()),
-                        PapiConsistencyError
+                        row.symbol() == symbol,
+                        PapiConsistencyError::new(endpoint.path(), "unexpected symbol", row.id())
                     );
                     anyhow::ensure!(
                         (lo..=hi).contains(&row.selection_time_ms()),
                         PapiCoverageError
                     );
-                }
-
-                let saturated = page.len() == PAGE_LIMIT;
-
-                for row in page {
-                    if let Some(previous) = result.get(&row.id()) {
-                        anyhow::ensure!(
-                            serde_json::to_string(previous)? == serde_json::to_string(&row)?,
-                            PapiConsistencyError
-                        );
-                    } else {
-                        result.insert(row.id(), row);
-                    }
+                    insert_consistent(&mut result, row.id(), row, endpoint.path())?;
                 }
 
                 if saturated {
@@ -195,8 +187,23 @@ impl HistoryRow for TradeRow {
 pub(crate) struct PapiCoverageError;
 
 #[derive(Debug, Error)]
-#[error("Contradictory or duplicate PAPI response identities")]
-pub(crate) struct PapiConsistencyError;
+#[error("PAPI response identity conflict in {origin}: {reason} (fingerprint={fingerprint})")]
+pub(crate) struct PapiConsistencyError {
+    origin: &'static str,
+    reason: &'static str,
+    fingerprint: String,
+}
+
+impl PapiConsistencyError {
+    pub(crate) fn new(origin: &'static str, reason: &'static str, id: impl Display) -> Self {
+        let digest = blake3::hash(id.to_string().as_bytes()).to_hex();
+        Self {
+            origin,
+            reason,
+            fingerprint: digest[..12].to_owned(),
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 #[error("Invalid PAPI report response schema")]

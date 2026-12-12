@@ -27,6 +27,7 @@ mod tests;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    time::Duration,
 };
 
 use nautilus_binance::common::{
@@ -136,6 +137,14 @@ pub(crate) struct ReportCollector<'a> {
     pub(crate) cancel: &'a CancellationToken,
     pub(crate) budget: RequestBudget,
     pub(crate) responses: Vec<BinancePapiResponseMetadata>,
+    pub(crate) rebuild: Option<RebuildBatch>,
+}
+
+pub(crate) struct RebuildBatch {
+    pub(crate) operation_timeout: Duration,
+    pub(crate) max_requests: u32,
+    pub(crate) max_rows: usize,
+    pub(crate) envelope: RequestBudget,
 }
 
 impl ReportCollector<'_> {
@@ -168,9 +177,19 @@ impl ReportCollector<'_> {
                 Ok(rows) => {
                     for row in rows {
                         if require_history {
-                            merge_recovery_order(&mut book.orders, row, self.context(symbol)?)?;
+                            merge_recovery_order(
+                                &mut book.orders,
+                                row,
+                                self.context(symbol)?,
+                                "openOrders/allOrders",
+                            )?;
                         } else {
-                            insert_consistent(&mut book.orders, row.order_id, row)?;
+                            insert_consistent(
+                                &mut book.orders,
+                                row.order_id,
+                                row,
+                                HistoryEndpoint::Orders.path(),
+                            )?;
                         }
                     }
                 }
@@ -184,7 +203,7 @@ impl ReportCollector<'_> {
             {
                 Ok(rows) => {
                     for row in rows {
-                        insert_algo(&mut book.algos, row)?;
+                        merge_algo(&mut book.algos, row, HistoryEndpoint::Algos.path())?;
                     }
                 }
                 Err(e) if require_history => return Err(e),
@@ -199,7 +218,7 @@ impl ReportCollector<'_> {
                     for row in rows {
                         // Millisecond query bounds enclose the exact requested nanosecond window
                         if window.contains(row.time.nanoseconds) {
-                            insert_consistent(&mut book.trades, row.id, row)?;
+                            book.trades.insert(row.id, row);
                         }
                     }
                 }
@@ -214,23 +233,47 @@ impl ReportCollector<'_> {
         for (symbol, mut book) in books {
             self.resolve_children(&symbol, &mut book).await?;
 
-            let mut lookup_ids = BTreeSet::new();
+            let mut trade_totals = BTreeMap::new();
+            let mut stale_intervals = BTreeSet::new();
 
             for trade in book.trades.values() {
                 commission(trade)?;
+                let total = trade_totals.entry(trade.order_id).or_insert(Decimal::ZERO);
+                *total = total
+                    .checked_add(trade.qty.value())
+                    .ok_or_else(|| anyhow::anyhow!("PAPI fill quantity overflow"))?;
 
-                // A fill can arrive between the order and trade history reads
-                if book.orders.get(&trade.order_id).is_none_or(|order| {
-                    !book.children.contains_key(&trade.order_id)
-                        && validate_fill_interval(order, trade).is_err()
-                }) {
-                    lookup_ids.insert(trade.order_id);
+                if book
+                    .orders
+                    .get(&trade.order_id)
+                    .is_some_and(|order| validate_fill_interval(order, trade).is_err())
+                {
+                    stale_intervals.insert(trade.order_id);
                 }
             }
 
-            for id in lookup_ids {
-                let order = self.lookup_ordinary(&symbol, Some(id), None).await?;
-                book.orders.insert(id, order);
+            for (id, total) in trade_totals {
+                if book.children.contains_key(&id) {
+                    continue;
+                }
+
+                if let Some(order) = book.orders.get(&id)
+                    && !stale_intervals.contains(&id)
+                {
+                    if total > order.executed_qty.value() {
+                        // Later fills can share the order snapshot's last venue millisecond
+                        let latest = self.lookup_ordinary(&symbol, Some(id), None).await?;
+                        merge_recovery_order(
+                            &mut book.orders,
+                            latest,
+                            self.context(&symbol)?,
+                            "order lookup",
+                        )?;
+                    }
+                } else {
+                    let order = self.lookup_ordinary(&symbol, Some(id), None).await?;
+                    book.orders.insert(id, order);
+                }
             }
 
             let (symbol_orders, symbol_fills) = self.build_reports(&symbol, &book, Some(window))?;
@@ -251,6 +294,10 @@ impl ReportCollector<'_> {
         mass_status.add_order_reports(orders);
         mass_status.add_fill_reports(fills);
         mass_status.add_position_reports(positions);
+
+        if let Some(batch) = &self.rebuild {
+            batch.envelope.check()?;
+        }
 
         let snapshot = BinancePapiReadOnlySnapshot {
             mass_status,
@@ -343,7 +390,11 @@ impl ReportCollector<'_> {
         anyhow::ensure!(
             venue_id.is_none_or(|id| report.venue_order_id == id)
                 && client_id.is_none_or(|id| report.client_order_id == Some(id)),
-            PapiConsistencyError
+            PapiConsistencyError::new(
+                "order lookup",
+                "requested identity mismatch",
+                report.venue_order_id
+            )
         );
         self.budget.check()?;
         Ok(report)
@@ -374,7 +425,7 @@ impl ReportCollector<'_> {
                 .await?;
             let rows: Vec<JsonObject<PositionRow>> =
                 serde_json::from_str(response.body.get()).map_err(|_| PapiSchemaError)?;
-            self.budget.charge_rows(rows.len())?;
+            self.charge_rows(rows.len())?;
             anyhow::ensure!(
                 rows.len() <= 1 && rows.first().is_none_or(|row| row.0.symbol == *symbol),
                 "PAPI position response does not uniquely cover the requested symbol"
@@ -418,11 +469,14 @@ impl ReportCollector<'_> {
                             | BinanceOrderStatus::PendingNew
                             | BinanceOrderStatus::PartiallyFilled
                             | BinanceOrderStatus::PendingCancel
-                    )
-                    && book.open_orders.insert(row.order_id),
-                PapiConsistencyError
+                    ),
+                PapiConsistencyError::new(
+                    "openOrders",
+                    "unexpected symbol or order status",
+                    row.order_id
+                )
             );
-            insert_consistent(&mut book.orders, row.order_id, row)?;
+            insert_consistent(&mut book.orders, row.order_id, row, "openOrders")?;
         }
 
         let algos: Vec<AlgoRow> = self
@@ -439,11 +493,14 @@ impl ReportCollector<'_> {
                         BinanceAlgoStatus::New
                             | BinanceAlgoStatus::Triggering
                             | BinanceAlgoStatus::Triggered
-                    )
-                    && book.open_algos.insert(row.algo_id),
-                PapiConsistencyError
+                    ),
+                PapiConsistencyError::new(
+                    "openAlgoOrders",
+                    "unexpected symbol or algo status",
+                    row.algo_id
+                )
             );
-            insert_algo(&mut book.algos, row)?;
+            insert_consistent(&mut book.algos, row.algo_id, row, "openAlgoOrders")?;
         }
 
         Ok(book)
@@ -465,18 +522,27 @@ impl ReportCollector<'_> {
             ) && algo_child_id(row)?.is_none()
             {
                 let full = self.lookup_algo(symbol, id).await?;
-                insert_algo(&mut book.algos, full)?;
+                merge_algo(&mut book.algos, full, "algo lookup")?;
             }
 
             if let Some(child_id) = algo_child_id(&book.algos[&id])? {
                 anyhow::ensure!(
                     book.children.insert(child_id, id).is_none(),
-                    PapiConsistencyError
+                    PapiConsistencyError::new(
+                        "algo linkage",
+                        "multiple parents for child order",
+                        child_id
+                    )
                 );
 
                 // A targeted child lookup supplies its current state even when history already has it
                 let child = self.lookup_ordinary(symbol, Some(child_id), None).await?;
-                insert_consistent(&mut book.orders, child.order_id, child)?;
+                insert_consistent(
+                    &mut book.orders,
+                    child.order_id,
+                    child,
+                    "child order lookup",
+                )?;
             }
         }
 
@@ -499,28 +565,40 @@ impl ReportCollector<'_> {
 
         let JsonObject(row): JsonObject<OrderRow> =
             serde_json::from_str(response.body.get()).map_err(|_| PapiSchemaError)?;
-        self.budget.charge_rows(1)?;
+        self.charge_rows(1)?;
         anyhow::ensure!(
             row.symbol == symbol
                 && order_id.is_none_or(|id| row.order_id == id)
                 && client_order_id.is_none_or(|id| row.client_order_id == id),
-            PapiConsistencyError
+            PapiConsistencyError::new("order lookup", "requested identity mismatch", row.order_id)
         );
         Ok(row)
     }
 
     async fn lookup_algo(&mut self, symbol: &str, algo_id: i64) -> anyhow::Result<AlgoRow> {
-        let mut rows: Vec<AlgoRow> = self
+        let rows: Vec<AlgoRow> = self
             .rows(&PapiRequest::Algo {
                 symbol: symbol.to_owned(),
                 algo_id,
             })
             .await?;
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or_else(|| {
+            PapiConsistencyError::new("algo lookup", "requested algo is missing", algo_id)
+        })?;
         anyhow::ensure!(
-            rows.len() == 1 && rows[0].symbol == symbol && rows[0].algo_id == algo_id,
-            "PAPI algo lookup did not resolve the exact requested identity"
+            row.symbol == symbol && row.algo_id == algo_id,
+            PapiConsistencyError::new("algo lookup", "requested identity mismatch", algo_id)
         );
-        Ok(rows.remove(0))
+
+        for duplicate in rows {
+            anyhow::ensure!(
+                serde_json::to_string(&row)? == serde_json::to_string(&duplicate)?,
+                PapiConsistencyError::new("algo lookup", "incompatible algo observations", algo_id)
+            );
+        }
+
+        Ok(row)
     }
 
     fn build_reports(
@@ -542,7 +620,7 @@ impl ReportCollector<'_> {
                 child_orders.insert(child.order_id, report.venue_order_id);
             }
 
-            anyhow::ensure!(clients.insert(report.client_order_id), PapiConsistencyError);
+            check_client_identity(&mut clients, &report)?;
             orders.insert(report.venue_order_id, report);
         }
 
@@ -552,7 +630,7 @@ impl ReportCollector<'_> {
             }
 
             let report = order_report(row, ctx, false)?;
-            anyhow::ensure!(clients.insert(report.client_order_id), PapiConsistencyError);
+            check_client_identity(&mut clients, &report)?;
             orders.insert(report.venue_order_id, report);
         }
 
@@ -585,7 +663,11 @@ impl ReportCollector<'_> {
                 .ok_or_else(|| anyhow::anyhow!("PAPI fill quantity overflow"))?;
             anyhow::ensure!(
                 *total <= order.filled_qty.as_decimal(),
-                "PAPI fills exceed the linked order's executed quantity"
+                PapiConsistencyError::new(
+                    "order/userTrades",
+                    "fills exceed the linked order's executed quantity",
+                    row.order_id,
+                )
             );
             linked_orders.insert(venue_id);
             fills.push(fill);
@@ -613,6 +695,17 @@ impl ReportCollector<'_> {
     }
 
     pub(crate) async fn raw(&mut self, request: &PapiRequest) -> anyhow::Result<RawResponse> {
+        if let Some(batch) = &self.rebuild {
+            batch.envelope.charge_request().map_err(|e| {
+                anyhow::Error::new(e).context("PAPI rebuild exceeded its total page or time limit")
+            })?;
+            let remaining = Duration::from_millis(batch.envelope.remaining_ms()?);
+            self.budget = RequestBudget::new(
+                batch.operation_timeout.min(remaining),
+                batch.max_requests,
+                batch.max_rows,
+            )?;
+        }
         let response = self
             .http
             .get(request, &self.budget, self.cancel)
@@ -625,11 +718,22 @@ impl ReportCollector<'_> {
         Ok(response)
     }
 
+    fn charge_rows(&self, count: usize) -> anyhow::Result<()> {
+        self.budget.charge_rows(count)?;
+
+        if let Some(batch) = &self.rebuild {
+            batch.envelope.charge_rows(count).map_err(|e| {
+                anyhow::Error::new(e).context("PAPI rebuild exceeded its total row or time limit")
+            })?;
+        }
+        Ok(())
+    }
+
     async fn rows<T: DeserializeOwned>(&mut self, request: &PapiRequest) -> anyhow::Result<Vec<T>> {
         let response = self.raw(request).await?;
         let rows: Vec<JsonObject<T>> =
             serde_json::from_str(response.body.get()).map_err(|_| PapiSchemaError)?;
-        self.budget.charge_rows(rows.len())?;
+        self.charge_rows(rows.len())?;
         Ok(rows.into_iter().map(|row| row.0).collect())
     }
 }
@@ -639,8 +743,6 @@ struct SymbolReports {
     orders: BTreeMap<i64, OrderRow>,
     algos: BTreeMap<i64, AlgoRow>,
     trades: BTreeMap<i64, TradeRow>,
-    open_orders: BTreeSet<i64>,
-    open_algos: BTreeSet<i64>,
     children: BTreeMap<i64, i64>,
 }
 
@@ -687,21 +789,36 @@ fn validate_client_identities(reports: &[OrderStatusReport]) -> anyhow::Result<(
     let mut clients = BTreeSet::new();
 
     for report in reports {
-        anyhow::ensure!(clients.insert(report.client_order_id), PapiConsistencyError);
+        check_client_identity(&mut clients, report)?;
     }
 
     Ok(())
 }
 
-// openOrders and allOrders are separate reads. The second may observe a genuine
-// execution or cancellation of the first read's working order.
+fn check_client_identity(
+    clients: &mut BTreeSet<Option<ClientOrderId>>,
+    report: &OrderStatusReport,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        clients.insert(report.client_order_id),
+        PapiConsistencyError::new(
+            "reconciled orders",
+            "client identity shared by multiple orders",
+            report.venue_order_id
+        )
+    );
+    Ok(())
+}
+
+// Successive REST reads may observe execution or cancellation of a working order
 fn merge_recovery_order(
     orders: &mut BTreeMap<i64, OrderRow>,
     row: OrderRow,
     ctx: ReportContext<'_>,
+    origin: &'static str,
 ) -> anyhow::Result<()> {
     let Some(open) = orders.get(&row.order_id) else {
-        return insert_consistent(orders, row.order_id, row);
+        return insert_consistent(orders, row.order_id, row, origin);
     };
     let earlier = order_report(open, ctx, false)?;
     let later = order_report(&row, ctx, false)?;
@@ -710,7 +827,7 @@ fn merge_recovery_order(
     {
         anyhow::ensure!(
             earlier.order_status.is_open() || earlier.order_status.is_inflight(),
-            PapiConsistencyError
+            PapiConsistencyError::new(origin, "incompatible order observations", row.order_id)
         );
         anyhow::ensure!(
             earlier.filled_qty <= later.filled_qty
@@ -723,25 +840,29 @@ fn merge_recovery_order(
                 && earlier.price == later.price
                 && earlier.reduce_only == later.reduce_only
                 && earlier.post_only == later.post_only,
-            PapiConsistencyError
+            PapiConsistencyError::new(origin, "incompatible order observations", row.order_id)
         );
         orders.insert(row.order_id, row);
         return Ok(());
     }
-    insert_consistent(orders, row.order_id, row)
+    insert_consistent(orders, row.order_id, row, origin)
 }
 
 fn insert_consistent<T: Serialize>(
     map: &mut BTreeMap<i64, T>,
     id: i64,
     row: T,
+    origin: &'static str,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(id > 0, PapiConsistencyError);
+    anyhow::ensure!(
+        id > 0,
+        PapiConsistencyError::new(origin, "nonpositive identity", id)
+    );
 
     if let Some(previous) = map.get(&id) {
         anyhow::ensure!(
             serde_json::to_string(previous)? == serde_json::to_string(&row)?,
-            PapiConsistencyError
+            PapiConsistencyError::new(origin, "different contents for the same identity", id)
         );
     } else {
         map.insert(id, row);
@@ -750,15 +871,22 @@ fn insert_consistent<T: Serialize>(
     Ok(())
 }
 
-fn insert_algo(map: &mut BTreeMap<i64, AlgoRow>, row: AlgoRow) -> anyhow::Result<()> {
-    anyhow::ensure!(row.algo_id > 0, PapiConsistencyError);
+fn merge_algo(
+    map: &mut BTreeMap<i64, AlgoRow>,
+    row: AlgoRow,
+    origin: &'static str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        row.algo_id > 0,
+        PapiConsistencyError::new(origin, "nonpositive algo identity", row.algo_id)
+    );
 
     if let Some(previous) = map.get(&row.algo_id) {
         let previous_id = algo_child_id(previous)?;
         let next_id = algo_child_id(&row)?;
         anyhow::ensure!(
             previous_id.is_none() || next_id.is_none() || previous_id == next_id,
-            PapiConsistencyError
+            PapiConsistencyError::new(origin, "incompatible algo observations", row.algo_id)
         );
         let mut previous_terms = previous.clone();
         let mut next_terms = row.clone();
@@ -766,7 +894,7 @@ fn insert_algo(map: &mut BTreeMap<i64, AlgoRow>, row: AlgoRow) -> anyhow::Result
         next_terms.actual_order_id = Field::Missing;
         anyhow::ensure!(
             serde_json::to_string(&previous_terms)? == serde_json::to_string(&next_terms)?,
-            PapiConsistencyError
+            PapiConsistencyError::new(origin, "incompatible algo observations", row.algo_id)
         );
 
         if previous_id.is_some() && next_id.is_none() {

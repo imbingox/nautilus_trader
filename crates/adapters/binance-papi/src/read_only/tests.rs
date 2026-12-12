@@ -1255,10 +1255,23 @@ async fn test_fills_backfill_orders_older_than_the_window() {
     assert!(!request.params.contains_key("startTime"));
 }
 
+#[rstest]
+#[case::late_fill(false)]
+#[case::same_millisecond_partial_fill(true)]
 #[tokio::test]
-async fn stale_order_history_is_refreshed_once_for_all_its_fills() {
-    let server = MockServer::new(|request| match request.path.as_str() {
-        "/papi/v1/um/allOrders" => Reply::json(&json!([testing::order()])),
+async fn stale_order_history_is_refreshed_once_for_all_its_fills(#[case] partial: bool) {
+    let server = MockServer::new(move |request| match request.path.as_str() {
+        "/papi/v1/um/allOrders" => {
+            let mut order = testing::order();
+
+            if partial {
+                order["status"] = json!("PARTIALLY_FILLED");
+                order["executedQty"] = json!("0.005");
+                order["avgPrice"] = json!("28511.00");
+                order["updateTime"] = json!(TRADE_TIME);
+            }
+            Reply::json(&json!([order]))
+        }
         "/papi/v1/um/userTrades" => {
             let mut first = testing::trade();
             first["qty"] = json!("0.005");
@@ -1542,6 +1555,63 @@ async fn test_request_and_row_budgets_bound_the_entire_collection() {
     assert_eq!(server.requests().len(), 3);
 }
 
+#[tokio::test]
+async fn paged_rebuild_collects_all_trades_after_request_and_row_budget_exhaustion() {
+    let server = MockServer::new(|request| match request.path.as_str() {
+        "/papi/v1/um/allOrders" => Reply::json(&json!([testing::filled_order()])),
+        "/papi/v1/um/userTrades" => {
+            let lo: u64 = request.params["startTime"].parse().unwrap();
+            let hi: u64 = request.params["endTime"].parse().unwrap();
+            let limit: usize = request.params["limit"].parse().unwrap();
+            let trades: Vec<_> = (0..10_u64)
+                .filter(|i| (lo..=hi).contains(&(TRADE_TIME - i)))
+                .take(limit)
+                .map(|i| {
+                    let mut trade = testing::trade();
+                    trade["id"] = json!(100 + i);
+                    trade["time"] = json!(TRADE_TIME - i);
+                    trade["qty"] = json!("0.001");
+                    trade
+                })
+                .collect();
+            Reply::json(&json!(trades))
+        }
+        _ => testing::quiet(request),
+    })
+    .await;
+    let mut config = testing::config(&server.url);
+    config.max_requests = 3;
+    config.max_rows = 4;
+    let client = BinancePapiReadOnlyClient::from_parts(
+        &config,
+        vec![testing::instrument("BTCUSDT")],
+        testing::gate(),
+        Arc::new(AtomicTime::new(false, ms(1_800_000_000_000))),
+    )
+    .unwrap();
+    let start = ms(TRADE_TIME - 1_000);
+    let end = ms(TRADE_TIME);
+    let error = client
+        .collect_mass_status(start, end, true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<PapiHttpError>(),
+        Some(&PapiHttpError::Budget)
+    );
+    let result = client.rebuild_mass_status(start, end).await.unwrap();
+    let fills = result.mass_status.fill_reports();
+    let trades = fills.values().next().unwrap();
+    assert_eq!(trades.len(), 10);
+    assert_eq!(
+        trades
+            .iter()
+            .map(|fill| fill.last_qty.as_decimal())
+            .sum::<rust_decimal::Decimal>(),
+        rust_decimal_macros::dec!(0.010)
+    );
+}
+
 #[rstest]
 #[case(true)]
 #[case(false)]
@@ -1692,7 +1762,7 @@ async fn test_open_algo_fetches_parent_link_and_child_without_a_second_order() {
                 parent.as_object_mut().unwrap().remove("actualOrderId");
                 Reply::json(&json!([parent]))
             }
-            "/papi/v1/um/algo/allAlgoOrders" => Reply::json(&json!([parent])),
+            "/papi/v1/um/algo/allAlgoOrders" => Reply::json(&json!([parent, parent])),
             "/papi/v1/um/openOrders" => Reply::json(&json!([child])),
             "/papi/v1/um/order" => Reply::json(&child),
             _ => testing::quiet(request),
@@ -1823,22 +1893,51 @@ async fn test_invalid_position_coverage_never_synthesizes_flat(#[case] response:
     );
 }
 
+#[rstest]
+#[case::open_orders("/papi/v1/um/openOrders")]
+#[case::order_history("/papi/v1/um/allOrders")]
+#[case::open_algos("/papi/v1/um/algo/openAlgoOrders")]
+#[case::algo_history("/papi/v1/um/algo/allAlgoOrders")]
 #[tokio::test]
-async fn test_duplicate_history_identity_is_fatal() {
-    let server = MockServer::new(|request| {
-        if request.path == "/papi/v1/um/allOrders" {
-            Reply::json(&json!([testing::order(), testing::order()]))
-        } else {
-            testing::quiet(request)
-        }
-    })
-    .await;
-    assert!(
-        testing::client(&server, &["BTCUSDT"])
+async fn test_duplicate_orders_require_identical_contents(#[case] endpoint: &'static str) {
+    for conflict in [false, true] {
+        let server = MockServer::new(move |request| {
+            if request.path == endpoint {
+                let row = if endpoint.contains("/algo/") {
+                    let mut row = testing::algo();
+                    row["symbol"] = json!("BTCUSDT");
+                    row["createTime"] = json!(TRADE_TIME - 1_000);
+                    row["updateTime"] = row["createTime"].clone();
+                    row
+                } else {
+                    testing::order()
+                };
+                let mut duplicate = row.clone();
+
+                if conflict {
+                    duplicate["price"] = json!("123.45");
+                }
+                Reply::json(&json!([row, duplicate]))
+            } else {
+                testing::quiet(request)
+            }
+        })
+        .await;
+        let result = testing::client(&server, &["BTCUSDT"])
             .generate_mass_status(ms(TRADE_TIME - 2_000), ms(TRADE_TIME))
-            .await
-            .is_err()
-    );
+            .await;
+
+        if conflict {
+            let e = result.unwrap_err();
+            assert!(
+                e.is::<crate::reports::history::PapiConsistencyError>(),
+                "{e}"
+            );
+            assert!(e.to_string().contains("fingerprint="));
+        } else {
+            assert_eq!(result.unwrap().mass_status.order_reports().len(), 1);
+        }
+    }
 }
 
 #[tokio::test]

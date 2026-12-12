@@ -35,6 +35,8 @@ pub(super) struct FactApplication {
 #[derive(Debug)]
 pub(super) struct FactState {
     max_facts: usize,
+    retired_through_ms: Option<i64>,
+    pub(super) pending_rollover: Option<(u64, i64)>,
     orders: BTreeMap<(String, i64), OrderFact>,
     algos: BTreeMap<(String, i64), AlgoFact>,
     trades: BTreeMap<(String, i64, i64), (u64, super::messages::FillFact)>,
@@ -48,6 +50,8 @@ impl FactState {
     pub(super) fn new(max_facts: usize) -> Self {
         Self {
             max_facts,
+            retired_through_ms: None,
+            pending_rollover: None,
             orders: BTreeMap::new(),
             algos: BTreeMap::new(),
             trades: BTreeMap::new(),
@@ -84,12 +88,37 @@ impl FactState {
     pub(super) fn fills_after(
         &self,
         applied: u64,
-    ) -> impl Iterator<Item = (&str, &super::messages::FillFact)> {
+    ) -> impl Iterator<Item = (&OrderFact, &super::messages::FillFact)> {
         self.trades
             .iter()
-            .filter_map(move |((symbol, _, _), (version, fill))| {
-                (*version > applied).then_some((symbol.as_str(), fill))
+            .filter(move |(_, (version, _))| *version > applied)
+            .map(|((symbol, order_id, _), (_, fill))| {
+                let order = &self.orders[&(symbol.clone(), *order_id)];
+                (order, fill)
             })
+    }
+
+    pub(super) fn needs_rollover(&self) -> bool {
+        // The next ordinary execution can add both an order and a trade identity
+        self.fact_count() >= self.max_facts.saturating_sub(1).max(1)
+    }
+
+    pub(super) fn finish_rollover(&mut self, applied: u64) {
+        if let Some((version, cutoff)) = self.pending_rollover
+            && applied == version
+        {
+            let cutoff = self
+                .orders
+                .values()
+                .map(|order| order.transaction_time_ms)
+                .chain(self.trades.values().map(|(_, fill)| fill.trade_time_ms))
+                .fold(cutoff, i64::max);
+            self.orders.clear();
+            self.algos.clear();
+            self.trades.clear();
+            self.retired_through_ms = Some(self.retired_through_ms.unwrap_or(cutoff).max(cutoff));
+            self.pending_rollover = None;
+        }
     }
 
     pub(super) fn has_dirty_sources(&self) -> bool {
@@ -177,6 +206,15 @@ impl FactState {
             } else {
                 existing_order.expect("existing order is present when an order update is retained")
             };
+
+            if self.retired_through_ms.is_some_and(|cutoff| {
+                retained.transaction_time_ms <= cutoff
+                    || inserted_fill
+                        .as_ref()
+                        .is_some_and(|fill| fill.trade_time_ms <= cutoff)
+            }) {
+                return self.changed(true, false, None);
+            }
             self.changed(
                 false,
                 false,
@@ -419,6 +457,25 @@ mod tests {
                 .is_err()
         );
         assert!(state.trades.keys().any(|(_, _, trade_id)| *trade_id == 7));
+    }
+
+    #[rstest]
+    fn rollover_requires_application_and_routes_old_fills_through_reconciliation() {
+        let mut state = FactState::new(3);
+        let first = order(7, dec!(0.001));
+        state.apply(PapiWsEvent::Order(first.clone())).unwrap();
+        assert!(state.needs_rollover());
+        state.pending_rollover = Some((2, first.transaction_time_ms));
+        state.finish_rollover(1);
+        assert_eq!(state.fact_count(), 2);
+        state.fact_version = 2;
+        state.finish_rollover(2);
+        assert_eq!(state.fact_count(), 0);
+        let replay = state.apply(PapiWsEvent::Order(first)).unwrap();
+        assert!(replay.requires_recovery);
+        assert!(replay.order.is_none());
+        assert_eq!(state.fills_after(2).count(), 1);
+        assert_eq!(state.fact_version, 3);
     }
 
     #[rstest]

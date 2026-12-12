@@ -81,11 +81,11 @@ pub(super) fn replay_recovery_updates(
             .find(|existing| existing.trade_id == fill.trade_id)
         {
             if !same_recovery_fill(existing, fill) {
-                anyhow::bail!(
-                    "PAPI recovery trade {} conflicts with venue order {}",
-                    fill.trade_id,
-                    fill.venue_order_id
-                );
+                anyhow::bail!(crate::reports::history::PapiConsistencyError::new(
+                    "userTrades/private stream",
+                    "conflicting fill evidence",
+                    fill.trade_id
+                ));
             }
 
             if prior.is_some_and(|order| {

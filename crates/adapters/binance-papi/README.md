@@ -72,16 +72,33 @@ position changes must agree. The worker reads wallet and margin risk after the c
 Subsequent updates stay queued until the engine acknowledges the checkpoint. Continuous
 ordinary fills can therefore be applied without waiting for a quiet history scan. A temporary
 stream queue overflow triggers transport replacement and a new REST baseline. An exhausted
-request budget retries on the fallback schedule.
+mass-status budget switches the next fallback to individually budgeted REST pages over the
+same history interval. Historical page sizes respect the configured row limit. The combined
+rebuild has ceilings of 10 minutes, 10,000 page reads and 1,000,000 decoded rows. Each attempt
+delivers one reconciled checkpoint. A failed page invalidates the attempt.
 
-If a fill falls outside its source order's execution interval, reconciliation checks the order
-by symbol and order ID. If the timestamps still disagree, the account stays restricted and the
+Near the stream identity retention limit, the worker queues new frames and takes a REST
+baseline. Engine acknowledgement releases the previous identities. A late execution from the
+retired interval triggers reconciliation. Conflicting REST and stream fills retain their
+unapplied evidence across retries, including the trade time when it precedes the usual lookback.
+
+Reconciliation checks the ordinary order by symbol and order ID when a fill falls outside its
+execution interval or the observed trades exceed its executed quantity. The latter check also
+covers multiple trades in one venue millisecond. If the timestamps still disagree, the account stays restricted and the
 worker retries on the fallback schedule. The failure identifies the order, trade, three venue
 timestamps in milliseconds, and how far the fill fell before creation or after the last update.
 
-The `fallback_recovery` object includes the last failure, last attempt time, next attempt time,
-and whether manual intervention is required. Authentication failures, closed rate-limit gates,
-and conflicting facts require intervention. Strategies can resume position-dependent work once
+A stale, missing, refreshing or inconsistently timed wallet or risk observation triggers a fresh
+collection on the fallback schedule. Identical order and trade rows in REST lists count once. Conflicting REST identities invalidate
+the collection. The worker retries the full reconciliation on the fallback schedule. The failure
+identifies the source and includes a fingerprint of the affected identity.
+
+During an outage, `fallback_recovery.unavailable_elapsed_ms` measures how long the account has
+been unavailable. The first, latest and scheduled fallback attempts appear in `first_attempt_ns`,
+`last_attempt_ns` and `next_attempt_ns`. After application, `last_recovered_outage_ms` records
+the total duration of the recovered outage. The object also includes the last failure and whether
+manual intervention is required. Authentication failures, closed rate-limit gates and conflicting
+private-stream facts require intervention. Strategies can resume position-dependent work once
 `account_state_current` is true. Trading admission continues to use the configured permissions.
 
 The independent factory name and default client ID are `BINANCE_PAPI`. Instrument venue
